@@ -128,11 +128,15 @@ def build_jobs_snippet() -> str:
     return textwrap.dedent(
         """\
 _build_jobs() {
-  # Like GNU make, accept grouped short options (-kj4) and let the last job
-  # option win; a bare -j (unlimited) or no job option falls back to nproc.
+  # Like GNU make, accept grouped short options (-kj4), read a first word with
+  # no dash and no "=" as such a group (kj4), and let the last job option win;
+  # a bare -j (unlimited) or no job option falls back to nproc.
   local _jobs= _word _flags _i
   local -a _words
   read -ra _words <<<"${MAKEFLAGS:-}"
+  if [[ ${_words[0]:-} != *=* && ${_words[0]:-} != -* ]]; then
+    _words[0]=-${_words[0]:-}
+  fi
   for ((_i = 0; _i < ${#_words[@]}; _i++)); do
     _word=${_words[_i]}
     case $_word in
@@ -144,6 +148,11 @@ _build_jobs() {
           _i=$((_i + 1))
           _jobs=${_words[_i]}
         fi
+        ;;
+      --directory|--eval|--file|--makefile|--include-dir|--jobserver-style|\\
+      --old-file|--assume-old|--what-if|--new-file|--assume-new)
+        # Without "=", these take the next word as their argument.
+        _i=$((_i + 1))
         ;;
       --*) ;;
       -*)
@@ -158,7 +167,7 @@ _build_jobs() {
               fi
               break
               ;;
-            [CfIoW])
+            [CEfIoW])
               # These take an argument, attached or in the next word.
               if [[ -z ${_flags:1} ]]; then
                 _i=$((_i + 1))

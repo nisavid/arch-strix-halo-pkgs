@@ -1830,33 +1830,92 @@ def test_real_lemonade_packages_share_one_source_pin() -> None:
         ("-j4 -j", None),
         ("-C -j9", None),
         ("-j4 -- -j9", "4"),
+        ("kj4", "4"),
+        ("kj 4", "4"),
+        ("CC=x -j4", "4"),
+        ("CC=xj4", None),
+        ("A=xj4", None),
+        ("-E -j9", None),
+        ("-kE -j9", None),
+        ("-EX=1 -j9", "9"),
+        ("-E X=1 -j4", "4"),
+        ("--eval -j9", None),
+        ("--eval=X=1 -j9", "9"),
+        ("--directory -j9", None),
+        ("--file -j9", None),
+        ("--makefile -j9", None),
+        ("--include-dir -j9", None),
+        ("--jobserver-style -j9", None),
+        ("--old-file -j9", None),
+        ("--old-file x -j4", "4"),
+        ("--assume-old -j9", None),
+        ("--what-if -j9", None),
+        ("--new-file -j9", None),
+        ("--assume-new -j9", None),
+        ("-j4 --old-file -j9", "4"),
         ("-j", None),
         ("", None),
     ],
 )
 def test_build_jobs_helper_reads_the_makeflags_job_cap(makeflags: str, expected: str | None) -> None:
     script = render_recipe_scaffolds.build_jobs_snippet() + "_build_jobs\n"
+    # nproc honours OMP_NUM_THREADS and OMP_THREAD_LIMIT, so the reference call
+    # must not inherit the caller's environment either.
+    env = {"PATH": "/usr/bin:/bin", "MAKEFLAGS": makeflags}
     result = subprocess.run(
         ["bash", "-c", script],
-        env={"PATH": "/usr/bin:/bin", "MAKEFLAGS": makeflags},
+        env=env,
         capture_output=True,
         text=True,
         check=True,
     )
-    nproc = subprocess.run(["nproc"], capture_output=True, text=True, check=True).stdout.strip()
+    nproc = subprocess.run(["nproc"], env=env, capture_output=True, text=True, check=True).stdout.strip()
     assert result.stdout.strip() == (expected or nproc)
 
 
+HARDCODED_NPROC = re.compile(
+    r"""(?:-j|--jobs|--parallel|MAX_JOBS=|CMAKE_BUILD_PARALLEL_LEVEL=)[\s=]*"?"""
+    r"""\$\((?:\s*nproc\b|\([^\n]*?\bnproc\b)"""
+)
+
+
+@pytest.mark.parametrize(
+    ("line", "rejected"),
+    [
+        ("make -j$(nproc)", True),
+        ('make -j "$(nproc)"', True),
+        ('export MAX_JOBS="$(nproc)"', True),
+        ('cmake --build build --parallel "$(nproc)"', True),
+        ("cmake --build build --parallel=$(nproc)", True),
+        ("export CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)", True),
+        ("make --jobs=$(nproc)", True),
+        ("make -j$(($(nproc) / 2))", True),
+        ('make -j"$(( $(nproc) - 1 ))"', True),
+        ("make -j$((`nproc` + 1))", True),
+        ('make -j"$(_build_jobs)"', False),
+        ('cmake --build build --parallel "$(_build_jobs)"', False),
+        ('export MAX_JOBS="${MAX_JOBS:-$(_build_jobs)}"', False),
+    ],
+)
+def test_hardcoded_nproc_guard_matches_each_form(line: str, rejected: bool) -> None:
+    assert bool(HARDCODED_NPROC.search(line)) is rejected
+
+
 def test_pkgbuilds_take_parallelism_from_makepkg() -> None:
-    hardcoded = re.compile(r'(-j\s*"?\$\(nproc\)|MAX_JOBS="?\$\(nproc\))')
     offenders = [
         str(path.relative_to(REPO_ROOT))
         for path in sorted((REPO_ROOT / "packages").glob("*/PKGBUILD"))
-        if hardcoded.search(path.read_text(encoding="utf-8"))
+        if HARDCODED_NPROC.search(path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
-    assert not hardcoded.search(MODULE_PATH.read_text(encoding="utf-8"))
+    assert not HARDCODED_NPROC.search(MODULE_PATH.read_text(encoding="utf-8"))
     pytorch = (REPO_ROOT / "packages/python-pytorch-opt-rocm-gfx1151/PKGBUILD").read_text(encoding="utf-8")
     assert 'export MAX_JOBS="${MAX_JOBS:-$(_build_jobs)}"' in pytorch
     for package in ("aocl-libm-gfx1151", "lemonade-app", "lemonade-server", "python-gfx1151"):
         assert '-j"$(_build_jobs)"' in (REPO_ROOT / "packages" / package / "PKGBUILD").read_text(encoding="utf-8")
+    # Every package that calls the helper carries the renderer's current text.
+    helper = render_recipe_scaffolds.build_jobs_snippet().strip()
+    for path in sorted((REPO_ROOT / "packages").glob("*/PKGBUILD")):
+        pkgbuild = path.read_text(encoding="utf-8")
+        if "_build_jobs" in pkgbuild:
+            assert helper in pkgbuild, path.parent.name
