@@ -4,6 +4,91 @@ The package, deployment, and live-validation narrative below remains a
 2026-06-15 snapshot. Dated records come first, newest first; older
 reconciliations remain as dated history.
 
+## 2027-01-01 Pillow 13.0.0 Update (Installed and Published)
+
+The owner approved updating `python-pillow-gfx1151` early for its security
+fixes ([#220](https://github.com/nisavid/arch-strix-halo-pkgs/issues/220)).
+The package source moves from 12.3.0 to 13.0.0. Upstream's advisory list has
+13 advisories fixed in 12.3.0 and 43 fixed in 13.0.0; two of those 56 affect
+only Windows. The package carries no source patches, and every file the source
+archive shares with the project's `13.0.0` tag is identical.
+
+**Two advisories are still open with 13.0.0 installed:**
+
+- GHSA-78g4-xqwv-q3g8 (OSV-2025-219, high) is a heap overflow in OpenJPEG 2.5.3
+  and 2.5.4 that opening a JPEG 2000 image can reach. Upstream lists it as
+  fixed in 13.0.0 because its wheels carry a patched OpenJPEG. This package
+  links the system `openjpeg2`, and Arch's 2.5.4-1, built in September 2025, predates the
+  February 2026 fix. Only a fixed `openjpeg2` closes it. 12.2.0 had the same
+  exposure, and the 13.0.0 build keeps JPEG 2000 support on.
+- CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, low) is a crash in ImageMath integer
+  division. Upstream lists 13.1.0, not yet released, as the fixed version.
+
+States recorded separately:
+
+- **Source updated:** 12.3.0 to 13.0.0.
+- **Built:** `python-pillow-gfx1151 13.0.0-1`, sha256
+  `1d7bf721561ddbaac8e150699de2ba4020548718a4ef4615ba001707383ca479`, on the
+  host with python-gfx1151 3.14.6-1 and rocm-llvm-gfx1151 7.13.0-4. The first
+  package had no Python bytecode, because `PYTHONPYCACHEPREFIX` was set while
+  it was made. It was repackaged with that unset; the eight compiled
+  modules are byte-identical in both.
+- **Linked:** freetype2, lcms2, libtiff, libjpeg-turbo, openjpeg2, libwebp,
+  libavif, libraqm, libimagequant, libxcb, and zlib, the same set as 12.2.0.
+- **Tested before installation**, on the unpacked package with the GPU hidden:
+  upstream's `selftest.py` passes its 59 tests. Upstream's full `Tests/` suite,
+  from the source tree of the `13.0.0` tag, has 5,754 passes, one failure, 47
+  skips, and three expected failures.
+- **Installed:** by the owner on 2027-01-01, replacing 12.2.0-1. `pacman -Qkk`
+  reports no altered files.
+- **Installed-smoked:** the checks listed below pass.
+- **Published:** 2027-01-01, to the local package repository. In its package
+  and file databases only the new Pillow entry was added, and its checksum
+  matches the archive.
+- **Live-scenario validated:** no.
+
+The one failure is `Tests/test_qt_image_qapplication.py::test_sanity`, which
+expects exact pixels from an image drawn through a Qt label. It fails the same
+way with 12.2.0 on this desktop, which runs at 2x scale, and passes with both
+versions on Qt's offscreen display at 1x.
+
+The installed checks ran on the CPU:
+
+- Every codec and feature listed above loads. Small PNG, BMP, TIFF, PPM, TGA,
+  GIF, JPEG, JPEG 2000, WebP, AVIF, and EPS images open correctly.
+- Matplotlib saves and reads its image formats, including a 16-bit PNG and an
+  animated GIF. Inkscape's extension library loads and its array call works.
+- TorchVision converts 8-bit and 16-bit images. 13.0.0 no longer accepts an
+  `Image.fromarray` mode that changes the data type, and the packaged release
+  avoids that call on Pillow 11.3 and later.
+- Keras `save_img` with its default scaling writes a PNG. With `scale=False`, a
+  single-channel array with values above 255 becomes a mode `I` image, and
+  saving that as PNG now raises an error. 12.2.0 wrote a 16-bit PNG instead,
+  exact from 0 to 65535 and clipped only outside that range.
+
+Not tested:
+
+- What upstream's suite skipped: tests for Windows, macOS, or upstream's CI;
+  cases whose image files are not in the tag; tests that need `olefile`, Arro3,
+  Nanoarrow, or a Polish locale; screen capture, which failed on this desktop;
+  and three cases that do not apply to this build or its test font.
+- Whether the OpenJPEG overflow can be triggered here. It is listed as open
+  because the library predates the fix.
+- GPU use, the other installed packages that use Pillow, and generation C.
+
+Generation C accepts 13.0.0 without a version pin. Nothing in it is rebuilt for
+this now: the next build of its W2A root takes 13.0.0, and
+[#110](https://github.com/nisavid/arch-strix-halo-pkgs/issues/110) validates it
+there. Before the next root lock, build 13.0.0 in the generation C build root
+and publish that build to `ashp-w2a`; the host-built package above is not for
+that repository. The target lists name Pillow without a minimum version, so a
+lock made earlier silently takes 12.3.0-1 again. Until then the root holds
+12.3.0-1. The existing 12.3.0 results stay on record and count only for 12.3.0.
+The `pillow-12.3.0-pypi` ledger record stays with #110 and becomes superseded
+once that root has 13.0.0.
+
+This section records no freshness sweep.
+
 ## 2026-10-16 Freshness Dispositions and Confirming Sweep
 
 The daily metadata sweep adds five candidate records without changing C's

@@ -2970,6 +2970,36 @@ next_gate_issue = 110
 next_gate_label = "Pillow 12.3.0 W2A closure"
 last_reviewed = "2026-09-22"
 
+[candidates."pillow-13.0.0-pypi"]
+family = "pillow"
+packages = ["python-pillow-gfx1151"]
+source_kind = "pypi"
+check_id = "pypi"
+baseline_source_kind = "arch_package"
+baseline_latest = "13.0.0-1"
+covered_checks = [{ source_kind = "arch_package", check_id = "arch", latest = "13.0.0-1" }]
+previous_recorded = "12.3.0 / 12.2.0-1"
+latest = "13.0.0"
+discovery_status = "stable_update_available"
+disposition = "tracked"
+disposition_reason = "The owner approved updating Pillow early for its security fixes (#220). On 2027-01-01 13.0.0-1 was built, installed by the owner, installed-smoked, and published to the local package repository. Upstream's suite passes except one Qt display test that also fails with 12.2.0. GHSA-78g4-xqwv-q3g8 and GHSA-rr9w-vmjp-9cg9 are still open. Generation C accepts 13.0.0 at its next root build, once a 13.0.0 package built in the generation C build root is in ashp-w2a, and #110 validates it; pillow-12.3.0-pypi stays with #110 until then."
+salient_changes = [
+  "PyPI Pillow 13.0.0 (2026-10-16) is available after the 12.3.0 source lane and the previously installed 12.2.0; Arch python-pillow reports 13.0.0-1",
+  "Security fixes since 12.2.0: upstream publishes 13 advisories fixed in 12.3.0 and 43 fixed in 13.0.0, with two rated critical upstream: CVE-2026-96639 (GHSA-v9pv-5gc8-w2m6), stale image storage reused in multi-frame files, and CVE-2026-112398 (GHSA-5x8w-8jj5-q52h), a heap overflow in FlashPix JPEG decoding that needs python-olefile",
+  "Still open, although upstream counts it among the 43: GHSA-78g4-xqwv-q3g8 (OSV-2025-219, high), a heap overflow in OpenJPEG 2.5.3 and 2.5.4 reachable by opening a JPEG 2000 image. Upstream fixed it by patching the copy bundled in its wheels; this package links the system openjpeg2, and Arch's 2.5.4-1 predates the fix",
+  "Still open in 13.0.0: CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, low), a crash in ImageMath integer division; upstream lists 13.1.0, not yet released, as the fixed version",
+  "Removed since 12.2.0: saving mode I images as PNG, Image.fromarray modes that change the data type, Image.Image.get_child_images (now on ImageFile), Image._show, ImageCmsProfile.product_name and product_info, and ExifTags.IFD.Makernote",
+  "Changed without a release note: ImageFile.ImageFile is abstract, so a plug-in class must define _open, and StubImageFile plug-ins set _handler instead of defining _load",
+  "Python 3.11 is the minimum; the declared build requirements are still pybind11 and setuptools>=77, and the package carries no patches",
+]
+patch_carry_overlap = false
+package_source_update_needed = false
+host_validation_needed = false
+next_gate_kind = "github_issue"
+next_gate_issue = 220
+next_gate_label = "Merge the update, then reconcile the changed host baseline with #106"
+last_reviewed = "2027-01-01"
+
 [candidates."pydantic-core-2.48.0-pypi"]
 family = "pydantic_core"
 packages = ["python-pydantic-core-gfx1151"]
