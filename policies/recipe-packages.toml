@@ -847,7 +847,8 @@ scaffold_notes = [
 [packages.python-cryptography-gfx1151]
 recipe_key = "rust_wheels"
 template = "rust-wheel-pypi"
-upstream_version = "48.0.0"
+upstream_version = "51.0.1"
+pkgrel = 2
 pkgdesc = "Cryptographic recipes and primitives for Python rebuilt for Strix Halo gfx1151"
 url = "https://github.com/pyca/cryptography"
 license = ["Apache-2.0", "BSD-3-Clause"]
@@ -859,17 +860,17 @@ divergence_notes = [
   "Uses the optimized Python package as the interpreter baseline while otherwise tracking Arch's package shape closely."
 ]
 update_notes = [
-  "Always confirm the current Arch build backend requirements before updating this package; cryptography regularly changes Rust/setuptools details.",
-  "Treat any OpenSSL dependency drift in Arch as authoritative unless the recipe provides a concrete reason to diverge.",
+  "Always confirm the current Arch build backend requirements before updating this package; cryptography regularly changes Rust, maturin, and setuptools details.",
+  "Treat any OpenSSL dependency drift in Arch as authoritative unless the recipe provides a concrete reason to diverge. The build links the OpenSSL that the default pkg-config path names, so after each build check the NEEDED entries of `_rust.abi3.so` and keep `depends` on the package that owns those libraries: `openssl` for the `.so.4` pair, `openssl-3` for the `.so.3` pair.",
   "The package follows the current Arch/PyPI cryptography release and keeps the recipe Rust-wheel compiler lane while the build backend stays compatible with the repo-owned Rust-wheel scaffold."
 ]
 provides = ["python-cryptography"]
 conflicts = ["python-cryptography"]
 depends = ["glibc", "libgcc", "openssl", "python-cffi", "python-gfx1151"]
-makedepends = ["cargo", "python-build", "python-installer", "python-setuptools-rust", "python-wheel", "rocm-llvm-gfx1151", "rust"]
+makedepends = ["cargo", "python-build", "python-installer", "python-maturin", "python-setuptools", "python-wheel", "rocm-llvm-gfx1151", "rust"]
 pypi_name = "cryptography"
-sha256sums = ["5c3932f4436d1cccb036cb0eaef46e6e2db91035166f1ad6505c3c9d5a635920"]
-src_subdir = "cryptography-48.0.0"
+sha256sums = ["1f763c5bcb70bd3edcf94ba085ea576de3e1f8ca77703b7c06838a67762d7483"]
+src_subdir = "cryptography-51.0.1"
 patches_dir = "patches/python-cryptography-gfx1151"
 recipe_notes_override = """
 This package is the cryptography output from the shared `rust_wheels` recipe
@@ -882,10 +883,9 @@ cryptography is built with Rust flags:
   RUSTFLAGS="-C target-cpu=znver5 -C opt-level=3"
 This enables full AVX-512 + VAES codegen for Zen 5.
 
-Do NOT add -C lto=thin here without a package-specific setuptools-rust
-validation pass. The Arch-shaped cryptography build uses setuptools-rust
-rather than maturin, so keep LTO policy tied to the declared backend and the
-current upstream build-system metadata.
+Do NOT add -C lto=thin here without a package-specific maturin validation
+pass. Keep LTO policy tied to the declared backend and the current upstream
+build-system metadata.
 
 Rust's linker invokes `cc`, which resolves to the amdclang symlink, but AMD's
 wrapper rejects binaries not prefixed with "amd". The package therefore sets:
@@ -896,7 +896,7 @@ clang-specific flags (-famd-opt, -mllvm) that rustc's internal cc invocations
 for build scripts do not understand.
 """
 scaffold_notes = [
-  "This follows the recipe's Rust wheel build rules but still needs confirmation of the exact Arch build backend requirements on the current release."
+  "This follows the recipe's Rust wheel build rules with the backend that upstream declares: maturin, with cffi and setuptools for the OpenSSL bindings."
 ]
 
 [packages.python-pydantic-core-gfx1151]

@@ -10,14 +10,14 @@
     ],
     "source_patches": [],
     "update_notes": [
-      "Always confirm the current Arch build backend requirements before updating this package; cryptography regularly changes Rust/setuptools details.",
-      "Treat any OpenSSL dependency drift in Arch as authoritative unless the recipe provides a concrete reason to diverge.",
+      "Always confirm the current Arch build backend requirements before updating this package; cryptography regularly changes Rust, maturin, and setuptools details.",
+      "Treat any OpenSSL dependency drift in Arch as authoritative unless the recipe provides a concrete reason to diverge. The build links the OpenSSL that the default pkg-config path names, so after each build check the NEEDED entries of `_rust.abi3.so` and keep `depends` on the package that owns those libraries: `openssl` for the `.so.4` pair, `openssl-3` for the `.so.3` pair.",
       "The package follows the current Arch/PyPI cryptography release and keeps the recipe Rust-wheel compiler lane while the build backend stays compatible with the repo-owned Rust-wheel scaffold."
     ]
   },
   "name": "python-cryptography-gfx1151",
   "package_name": "python-cryptography-gfx1151",
-  "pkgver": "48.0.0",
+  "pkgver": "51.0.1",
   "policy": {
     "advisory_references": [
       "cachyos-extra-znver4/python-cryptography"
@@ -49,41 +49,43 @@
       "cargo",
       "python-build",
       "python-installer",
-      "python-setuptools-rust",
+      "python-maturin",
+      "python-setuptools",
       "python-wheel",
       "rocm-llvm-gfx1151",
       "rust"
     ],
     "patches_dir": "patches/python-cryptography-gfx1151",
     "pkgdesc": "Cryptographic recipes and primitives for Python rebuilt for Strix Halo gfx1151",
+    "pkgrel": 2,
     "provides": [
       "python-cryptography"
     ],
     "pypi_name": "cryptography",
     "recipe_key": "rust_wheels",
-    "recipe_notes_override": "This package is the cryptography output from the shared `rust_wheels` recipe\nphase. That phase also documents orjson, pydantic-core, tokenizers,\nsafetensors, and watchfiles as sibling Rust-wheel outputs, but those are not\ndependencies of `python-cryptography-gfx1151` unless listed in this package's\npolicy metadata.\n\ncryptography is built with Rust flags:\n  RUSTFLAGS=\"-C target-cpu=znver5 -C opt-level=3\"\nThis enables full AVX-512 + VAES codegen for Zen 5.\n\nDo NOT add -C lto=thin here without a package-specific setuptools-rust\nvalidation pass. The Arch-shaped cryptography build uses setuptools-rust\nrather than maturin, so keep LTO policy tied to the declared backend and the\ncurrent upstream build-system metadata.\n\nRust's linker invokes `cc`, which resolves to the amdclang symlink, but AMD's\nwrapper rejects binaries not prefixed with \"amd\". The package therefore sets:\nCARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=amdclang\n\nUnset CFLAGS/CXXFLAGS/LDFLAGS during Rust builds because they contain\nclang-specific flags (-famd-opt, -mllvm) that rustc's internal cc invocations\nfor build scripts do not understand.\n",
+    "recipe_notes_override": "This package is the cryptography output from the shared `rust_wheels` recipe\nphase. That phase also documents orjson, pydantic-core, tokenizers,\nsafetensors, and watchfiles as sibling Rust-wheel outputs, but those are not\ndependencies of `python-cryptography-gfx1151` unless listed in this package's\npolicy metadata.\n\ncryptography is built with Rust flags:\n  RUSTFLAGS=\"-C target-cpu=znver5 -C opt-level=3\"\nThis enables full AVX-512 + VAES codegen for Zen 5.\n\nDo NOT add -C lto=thin here without a package-specific maturin validation\npass. Keep LTO policy tied to the declared backend and the current upstream\nbuild-system metadata.\n\nRust's linker invokes `cc`, which resolves to the amdclang symlink, but AMD's\nwrapper rejects binaries not prefixed with \"amd\". The package therefore sets:\nCARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=amdclang\n\nUnset CFLAGS/CXXFLAGS/LDFLAGS during Rust builds because they contain\nclang-specific flags (-famd-opt, -mllvm) that rustc's internal cc invocations\nfor build scripts do not understand.\n",
     "scaffold_notes": [
-      "This follows the recipe's Rust wheel build rules but still needs confirmation of the exact Arch build backend requirements on the current release."
+      "This follows the recipe's Rust wheel build rules with the backend that upstream declares: maturin, with cffi and setuptools for the OpenSSL bindings."
     ],
     "sha256sums": [
-      "5c3932f4436d1cccb036cb0eaef46e6e2db91035166f1ad6505c3c9d5a635920"
+      "1f763c5bcb70bd3edcf94ba085ea576de3e1f8ca77703b7c06838a67762d7483"
     ],
-    "src_subdir": "cryptography-48.0.0",
+    "src_subdir": "cryptography-51.0.1",
     "template": "rust-wheel-pypi",
     "update_notes": [
-      "Always confirm the current Arch build backend requirements before updating this package; cryptography regularly changes Rust/setuptools details.",
-      "Treat any OpenSSL dependency drift in Arch as authoritative unless the recipe provides a concrete reason to diverge.",
+      "Always confirm the current Arch build backend requirements before updating this package; cryptography regularly changes Rust, maturin, and setuptools details.",
+      "Treat any OpenSSL dependency drift in Arch as authoritative unless the recipe provides a concrete reason to diverge. The build links the OpenSSL that the default pkg-config path names, so after each build check the NEEDED entries of `_rust.abi3.so` and keep `depends` on the package that owns those libraries: `openssl` for the `.so.4` pair, `openssl-3` for the `.so.3` pair.",
       "The package follows the current Arch/PyPI cryptography release and keeps the recipe Rust-wheel compiler lane while the build backend stays compatible with the repo-owned Rust-wheel scaffold."
     ],
-    "upstream_version": "48.0.0",
+    "upstream_version": "51.0.1",
     "url": "https://github.com/pyca/cryptography"
   },
   "provenance": {
     "output_root": "packages",
     "recipe_author": "Blackcat Informatics Inc.",
-    "recipe_commit": "a1d7a68",
-    "recipe_date": "20260427",
-    "recipe_history_count": 16,
+    "recipe_commit": "3f15f9f",
+    "recipe_date": "20260508",
+    "recipe_history_count": 17,
     "recipe_repo": "https://github.com/paudley/ai-notes",
     "recipe_subdir": "strix-halo",
     "repo_subpath": "."
@@ -94,11 +96,11 @@
       "cpython"
     ],
     "method": "cargo",
-    "notes": "This package is the cryptography output from the shared `rust_wheels` recipe\nphase. That phase also documents orjson, pydantic-core, tokenizers,\nsafetensors, and watchfiles as sibling Rust-wheel outputs, but those are not\ndependencies of `python-cryptography-gfx1151` unless listed in this package's\npolicy metadata.\n\ncryptography is built with Rust flags:\n  RUSTFLAGS=\"-C target-cpu=znver5 -C opt-level=3\"\nThis enables full AVX-512 + VAES codegen for Zen 5.\n\nDo NOT add -C lto=thin here without a package-specific setuptools-rust\nvalidation pass. The Arch-shaped cryptography build uses setuptools-rust\nrather than maturin, so keep LTO policy tied to the declared backend and the\ncurrent upstream build-system metadata.\n\nRust's linker invokes `cc`, which resolves to the amdclang symlink, but AMD's\nwrapper rejects binaries not prefixed with \"amd\". The package therefore sets:\nCARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=amdclang\n\nUnset CFLAGS/CXXFLAGS/LDFLAGS during Rust builds because they contain\nclang-specific flags (-famd-opt, -mllvm) that rustc's internal cc invocations\nfor build scripts do not understand.\n",
+    "notes": "This package is the cryptography output from the shared `rust_wheels` recipe\nphase. That phase also documents orjson, pydantic-core, tokenizers,\nsafetensors, and watchfiles as sibling Rust-wheel outputs, but those are not\ndependencies of `python-cryptography-gfx1151` unless listed in this package's\npolicy metadata.\n\ncryptography is built with Rust flags:\n  RUSTFLAGS=\"-C target-cpu=znver5 -C opt-level=3\"\nThis enables full AVX-512 + VAES codegen for Zen 5.\n\nDo NOT add -C lto=thin here without a package-specific maturin validation\npass. Keep LTO policy tied to the declared backend and the current upstream\nbuild-system metadata.\n\nRust's linker invokes `cc`, which resolves to the amdclang symlink, but AMD's\nwrapper rejects binaries not prefixed with \"amd\". The package therefore sets:\nCARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=amdclang\n\nUnset CFLAGS/CXXFLAGS/LDFLAGS during Rust builds because they contain\nclang-specific flags (-famd-opt, -mllvm) that rustc's internal cc invocations\nfor build scripts do not understand.\n",
     "patches": [],
     "phase": "H",
     "repo": null,
-    "src_dir": null,
+    "src_dir": "cryptography-51.0.1",
     "steps": [
       31
     ]

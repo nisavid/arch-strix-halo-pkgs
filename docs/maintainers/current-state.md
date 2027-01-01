@@ -4,6 +4,85 @@ The package, deployment, and live-validation narrative below remains a
 2026-06-15 snapshot. Dated records come first, newest first; older
 reconciliations remain as dated history.
 
+## 2027-01-01 cryptography 51.0.1 Update (51.0.1-1 Installed, 51.0.1-2 Built)
+
+On 2026-12-31 (US time) the owner
+[approved updating `python-cryptography-gfx1151` early](https://github.com/nisavid/arch-strix-halo-pkgs/issues/147#issuecomment-8290426391),
+ahead of post-closeout maintenance.
+[#217](https://github.com/nisavid/arch-strix-halo-pkgs/issues/217) tracks the
+update. It moves the package source from 48.0.0 past the fix floors of three
+advisories: CVE-2026-69249 and CVE-2026-69248 in the X.509 verifier (49.0.0),
+and CVE-2026-69247 in PKCS#7 decryption (50.0.0). The package carries no
+source patches.
+
+- The source archive's file contents match the project's `51.0.1` tag, apart
+  from the packaging metadata the archive adds and the CI files and test
+  vectors it leaves out.
+- The declared build backend is maturin, with cffi and setuptools. The
+  makedepends now name `python-maturin` and `python-setuptools` instead of
+  `python-setuptools-rust`.
+- Rendering with the current template and recipe input also adds an isolated
+  home directory and `RUSTUP_AUTO_INSTALL=0` to the build, and refreshes the
+  recorded recipe revision.
+
+Since 50.0.0, policies from `cryptography.x509.verification` accept ML-DSA-44,
+ML-DSA-65, and ML-DSA-87 public keys and signatures by default, and the Python
+API has no setting that turns them off. We keep upstream's default: it adds
+strong algorithms, a certificate still needs a chain to a trusted authority,
+and every release with all three fixes has it.
+
+Since 49.0.0, loading a finite-field Diffie-Hellman public key runs OpenSSL's
+full parameter check. Large keys with non-standard parameters can take seconds.
+That can slow a program that loads untrusted keys. It loosens no check, and
+every release with all three fixes has it.
+
+51.0.1-1 is installed and published to the local repository. On the installed
+package, both import orders with the TLS connections, the three advisory
+checks, and `ukify genkey` passed.
+
+51.0.1-2 adds the Python bytecode that 51.0.1-1 lacks: without it, Python run
+as root can write cache files that pacman does not own, and a later package
+that ships those files would fail to install. Its other files are identical to
+51.0.1-1's, apart from the installed-files list. It was repackaged from
+51.0.1-1's files without recompiling, and is neither published nor installed.
+Publish it by copying the file and running `repo-add`.
+Do not use `tools/amerge run`, `publish`, or `deploy`, or the `rsync --delete`
+step ([#151](https://github.com/nisavid/arch-strix-halo-pkgs/issues/151)).
+
+51.0.1-1 lacks the bytecode because the build shell set
+`PYTHONPYCACHEPREFIX`, which sent it outside the package. The recipe is
+unchanged, so before a full build, unset that and `PYTHONDONTWRITEBYTECODE`,
+then check that the package holds `.pyc` files.
+
+These checks passed on the unpacked 51.0.1-1 before the install:
+
+- Linkage: the extension links `libssl.so.4` and `libcrypto.so.4` and loaded
+  the host's OpenSSL 4.1.1. The built module needs OpenSSL 4.1 or later.
+- OpenSSL 3 and 4 in one process: the installed interpreter's `ssl` and
+  `hashlib` use OpenSSL 3, as 48.0.0 does, so this mix is new. Hashing,
+  signing, AES-GCM, and local TLS 1.2 and 1.3 connections passed with either
+  side imported first.
+- Advisories: the published scripts for CVE-2026-69249 and CVE-2026-69248 show
+  the fixes. In our own check for CVE-2026-69247, every error from five kinds
+  of bad key was the same. All three problems reproduce on 48.0.0.
+- Upstream's tests: 4642 passed and 182 were skipped. The skips include the
+  Wycheproof and x509-limbo tests, whose data was not fetched.
+- Consumers: `ukify genkey` worked. litellm's proxy module imported and its
+  encryption worked, with its missing `semver` and `expression` modules
+  supplied for the test. The proxy server was not started.
+
+No running service was restarted or tested. Two known points remain for the
+installed package:
+
+- litellm's proxy extra declares `cryptography>=49.0.0,<51.0`, which excludes
+  51.0.1. 48.0.0 was already outside that range.
+- twisted, dnspython, redis, and Samba's Kerberos tests import the DSA or
+  finite-field Diffie-Hellman modules, which are now deprecated.
+
+Package source updated and package built: yes, at 51.0.1-2. Published,
+installed, and installed-smoked: 51.0.1-1 yes, 51.0.1-2 no. Live-scenario
+validated: no. This section records no freshness sweep.
+
 ## 2026-10-16 Freshness Dispositions and Confirming Sweep
 
 The daily metadata sweep adds five candidate records without changing C's

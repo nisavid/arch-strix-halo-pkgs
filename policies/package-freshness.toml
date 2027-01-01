@@ -176,8 +176,8 @@ packages = ["python-cryptography-gfx1151"]
 priority = "medium"
 workflow = "upstream_source_update"
 checks = [
-  { id = "pypi", role = "primary", kind = "pypi", package = "cryptography", recorded = "48.0.0", comparison = "pep440" },
-  { id = "arch", role = "baseline", kind = "arch_package", package = "python-cryptography", recorded = "48.0.0-1", comparison = "pkgver" },
+  { id = "pypi", role = "primary", kind = "pypi", package = "cryptography", recorded = "51.0.1", comparison = "pep440" },
+  { id = "arch", role = "baseline", kind = "arch_package", package = "python-cryptography", recorded = "51.0.1-1", comparison = "pkgver" },
 ]
 
 [families.pydantic_core]
