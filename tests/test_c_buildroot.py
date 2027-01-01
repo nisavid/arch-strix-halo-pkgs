@@ -1,3 +1,4 @@
+import argparse
 import importlib.util
 import io
 import json
@@ -977,7 +978,7 @@ def test_pinned_makepkg_conf_values():
         return subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin", **env},
                               capture_output=True, text=True, check=True).stdout.splitlines()
 
-    # The default fits builds.slice; `enter --setenv ASHP_BUILD_JOBS=N` overrides it.
+    # The default of 6 fits a 32G limit; `enter --setenv ASHP_BUILD_JOBS=N` overrides it.
     assert run(ASHP_BUILD_JOBS="8")[:4] == ["-j8", "-j8", "8", "8"]
     out = run()
     assert out[:4] == ["-j6", "-j6", "6", "6"]
@@ -1106,19 +1107,73 @@ def _systemctl(stdout: str, returncode: int = 0):
 
 
 CAPPED = _systemctl("LoadState=loaded\nMemoryMax=34359738368\n")
-OUTSIDE = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-x.scope"
-INSIDE = "/user.slice/user-1000.slice/user@1000.service/builds.slice/run-r1.scope"
+GIB = 1 << 30
 
 
-def test_enter_starts_a_scope_in_the_build_slice_with_a_raised_oom_score():
-    wrapped = cbr.slice_wrapped(["bwrap", "--", "makepkg"], cgroup=OUTSIDE, runner=CAPPED)
-    assert wrapped == ["systemd-run", "--user", "--scope", "--slice=builds.slice",
-                       "choom", "-n", "500", "--", "bwrap", "--", "makepkg"]
+def scope_argv(limit: int) -> list[str]:
+    return ["systemd-run", "--user", "--scope", "--slice=builds.slice", "--expand-environment=no",
+            "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill",
+            "--", "choom", "-n", "500", "--"]
 
 
-def test_enter_inside_the_build_slice_only_raises_the_oom_score():
-    wrapped = cbr.slice_wrapped(["bwrap", "--", "makepkg"], cgroup=INSIDE, runner=CAPPED)
-    assert wrapped == ["choom", "-n", "500", "--", "bwrap", "--", "makepkg"]
+def write_meminfo(path: Path, available: int) -> Path:
+    path.write_text(f"MemTotal: 999999999 kB\nMemFree: 1 kB\nMemAvailable: {available // 1024} kB\n")
+    return path
+
+
+def test_enter_starts_its_own_memory_limited_scope_in_the_build_slice(tmp_path, capsys):
+    meminfo = write_meminfo(tmp_path / "meminfo", 30 * GIB)
+    wrapped = cbr.slice_wrapped(["bwrap", "--", "makepkg"], runner=CAPPED, meminfo=meminfo)
+    assert wrapped == [*scope_argv(22 * GIB), "bwrap", "--", "makepkg"]
+    assert "memory limit for this build: 22528 MiB" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("available, limit", [
+    (10 * GIB, 2 * GIB),      # the least that starts a build
+    (40 * GIB, 32 * GIB),     # exactly the slice's cap
+    (100 * GIB, 32 * GIB),    # never above it
+])
+def test_default_limit_leaves_a_reserve_and_stays_within_the_slice(available, limit):
+    assert cbr.default_memory_limit(available, 32 * GIB) == limit
+
+
+def test_enter_refuses_when_too_little_memory_is_available(tmp_path):
+    meminfo = write_meminfo(tmp_path / "meminfo", 10 * GIB - 1024)
+    with pytest.raises(cbr.BuildRootError, match="--memory-max"):
+        cbr.slice_wrapped(["bwrap"], runner=CAPPED, meminfo=meminfo)
+
+
+def test_memory_max_overrides_the_default_without_reading_meminfo(tmp_path):
+    wrapped = cbr.slice_wrapped(["bwrap"], memory_max=3 * GIB, runner=CAPPED, meminfo=tmp_path / "absent")
+    assert wrapped == [*scope_argv(3 * GIB), "bwrap"]
+
+
+def test_meminfo_without_mem_available_is_an_error(tmp_path):
+    (tmp_path / "meminfo").write_text("MemTotal: 1 kB\n")
+    with pytest.raises(cbr.BuildRootError, match="MemAvailable"):
+        cbr.available_memory(tmp_path / "meminfo")
+
+
+@pytest.mark.parametrize("text, size", [
+    ("4096", 4096), ("8K", 8 << 10), ("150M", 150 << 20), ("24G", 24 * GIB), ("1T", 1 << 40),
+])
+def test_parse_size(text, size):
+    assert cbr.parse_size(text) == size
+
+
+@pytest.mark.parametrize("text", ["", "0", "0G", "-1G", "1.5G", "24g", "24GB", "50%", "infinity", "1G\n"])
+def test_parse_size_rejects_anything_but_a_finite_positive_size(text):
+    with pytest.raises(argparse.ArgumentTypeError):
+        cbr.parse_size(text)
+
+
+def test_enter_cli_passes_memory_max_to_the_scope(tmp_path, monkeypatch):
+    launched = []
+    monkeypatch.setattr(cbr, "require_build_slice", lambda runner=None: 32 * GIB)
+    monkeypatch.setattr(cbr.os, "execvp", lambda file, args: launched.append(args))
+    cbr.main(["enter", str(tmp_path), "--memory-max", "5G", "--", "echo", "$HOME"])
+    assert launched[0][:len(scope_argv(0))] == scope_argv(5 * GIB)
+    assert launched[0][-2:] == ["echo", "$HOME"]
 
 
 @pytest.mark.parametrize("runner", [
@@ -1127,19 +1182,10 @@ def test_enter_inside_the_build_slice_only_raises_the_oom_score():
     _systemctl("", returncode=1),
 ])
 def test_enter_refuses_without_a_capped_build_slice(runner):
-    # An uncapped or missing slice must fail before any wrapping, even inside it.
-    for cgroup in (OUTSIDE, INSIDE):
+    # An uncapped or missing slice must fail before any wrapping, even with an override.
+    for memory_max in (None, GIB):
         with pytest.raises(cbr.BuildRootError, match="builds.slice"):
-            cbr.slice_wrapped(["bwrap"], cgroup=cgroup, runner=runner)
-
-
-def test_current_cgroup_reads_the_v2_entry(tmp_path):
-    proc = tmp_path / "cgroup"
-    proc.write_text(f"0::{INSIDE}\n")
-    assert cbr.current_cgroup(proc) == INSIDE
-    proc.write_text("1:name=systemd:/x\n")
-    with pytest.raises(cbr.BuildRootError):
-        cbr.current_cgroup(proc)
+            cbr.slice_wrapped(["bwrap"], memory_max=memory_max, runner=runner)
 
 
 # --- probe -------------------------------------------------------------------
@@ -1195,9 +1241,10 @@ def run_probe(tmp_path, monkeypatch, *, log=PROBE_OK_LOG, outputs=None, slice_ok
     def require_build_slice(runner=None):
         if not slice_ok:
             raise cbr.BuildRootError("builds.slice is not loaded; the host memory guards are not live")
+        return 32 * GIB
 
     monkeypatch.setattr(cbr, "require_build_slice", require_build_slice)
-    monkeypatch.setattr(cbr, "current_cgroup", lambda *a, **k: OUTSIDE)
+    monkeypatch.setattr(cbr, "default_memory_limit", lambda available, slice_max: 4 * GIB)
     monkeypatch.setattr(cbr.subprocess, "run", fake_run)
     a = cbr.build_parser().parse_args(["probe", str(root), "--work", str(work), "--foundation-repo", "found"])
     rc = cbr.cmd_probe(a)
@@ -1221,8 +1268,9 @@ def test_probe_launches_the_root_in_the_capped_build_slice(tmp_path, monkeypatch
     rc, report, launched = run_probe(tmp_path, monkeypatch)
     assert len(launched) == 1
     argv = launched[0]
-    assert argv[:8] == ["systemd-run", "--user", "--scope", "--slice=builds.slice", "choom", "-n", "500", "--"]
-    assert argv[8] == "bwrap" and argv[-2:] == ["bash", "/build/run.sh"]
+    head = scope_argv(4 * GIB)
+    assert argv[:len(head)] == head
+    assert argv[len(head)] == "bwrap" and argv[-2:] == ["bash", "/build/run.sh"]
     assert ("--dev-bind", "/dev/kfd", "/dev/kfd") in zip(argv, argv[1:], argv[2:])
     assert (rc, report["violations"]) == (0, [])
 

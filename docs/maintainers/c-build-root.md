@@ -51,21 +51,8 @@ it that way:
    (read-only). With `--net` it also binds `/etc/resolv.conf`.
    `LD_LIBRARY_PATH`, `PYTHONPATH`, `ROCM_PATH`, `HIP_PATH` and
    `CMAKE_PREFIX_PATH` are never passed in.
-   `enter` launches the whole bubblewrap command in the host's memory-capped
-   `builds.slice`: outside the slice it starts
-   `systemd-run --user --scope --slice=builds.slice choom -n 500 -- bwrap …`,
-   and inside the slice it adds only `choom -n 500`. Every process in the
-   root inherits the cap and the raised OOM score, so an overrun kills a
-   compiler and fails the build without touching the launching process. The
-   host's makepkg and ninja shims cannot see into the root, which is why the
-   launch itself is wrapped. `enter` refuses to start unless `builds.slice` is
-   loaded with a finite `MemoryMax`, because `systemd-run --slice=` would
-   otherwise create an uncapped slice. This replaces the earlier `SIGSTOP`
-   throttle, which paused new jobs but left running compilers holding their
-   memory. `probe` compiles with hipcc, CMake and makepkg, so it is launched
-   the same way and refuses the same way. The short `ldconfig` and
-   `update-ca-trust` runs after `populate`, `add` and `remove` are not builds
-   and run outside the slice.
+   `enter` runs the whole command under a
+   [memory limit of its own](#memory-limit-for-builds).
 4. **Ownership proof.** `populate` and `add` record every package's file list
    under `ROOT/.ashp-root/`. `verify` walks `/opt` and fails when any file is
    unowned, when any `/opt/rocm` file is owned by a non-foundation package,
@@ -101,6 +88,56 @@ source and file sha256. `populate` writes the lock it used to
 resolved again and compared with the manifest, as in step 5 of the procedure
 for moving the closure below. Keep that lock and the manifest next to the
 packages you build.
+
+## Memory limit for builds
+
+The host's `makepkg` and `ninja` shims cannot see into the bubblewrap root, so
+`enter` limits memory at the launch itself. Each run gets a new scope in the
+host's `builds.slice`. This needs systemd 254 or newer, which `enter` does not
+check.
+
+```sh
+systemd-run --user --scope --slice=builds.slice --expand-environment=no \
+  -p MemoryMax=LIMIT -p MemorySwapMax=0 -p OOMPolicy=kill \
+  -- choom -n 500 -- bwrap …
+```
+
+- **Limit.** By default it is the kernel's `MemAvailable` estimate at launch
+  less 8 GiB, which stays free for the rest of the host, and at most
+  `builds.slice`'s `MemoryMax`. `enter` prints it. Below 2 GiB of limit, that
+  is with less than 10 GiB available, `enter` refuses to start. Pass
+  `--memory-max SIZE` (for example `24G`; suffixes are powers of 1024) to set
+  the limit yourself. An override skips the 8 GiB reserve. `builds.slice`'s cap
+  still applies to it, even when the figure `enter` prints is higher.
+- **Overrun.** A build that needs more than its limit cannot swap, and the
+  kernel kills every process in its scope, compilers and `bwrap` included. The
+  command exits with status 137. The process that ran `enter` is in another
+  cgroup and keeps running. `journalctl --user -u UNIT`, with the scope name
+  that `systemd-run` printed, shows the OOM kill. `probe` instead reports
+  `probe script exited -9`, exits with status 1 and keeps the scope name in
+  `probe.log`.
+- **Own scope.** A caller that is already in `builds.slice` gets a new scope
+  too. The caller's own unit therefore does not limit or account the build, and
+  its `memory.peak` leaves the build out. The build's memory peak belongs to
+  the scope: `journalctl --user -u UNIT` shows it after the run.
+- **Refusal.** `enter` refuses to start unless `builds.slice` is loaded with a
+  finite `MemoryMax`, because `systemd-run --slice=` would otherwise create an
+  uncapped slice.
+
+`probe` compiles with hipcc, CMake and makepkg, so it is launched the same way,
+takes `--memory-max` and refuses the same way. The short `ldconfig` and
+`update-ca-trust` runs after `populate`, `add` and `remove` are not builds and
+run outside the slice.
+
+The limit is fixed at launch. Memory that something else claims later, such as
+GPU memory, does not lower it, and two builds started together each get their
+own. The slice's cap covers everything in the slice. When another build or a
+caller in the slice holds memory there, that cap can be reached first, and the
+kill can then fall on another build or on the caller. Run heavy builds one at a
+time.
+
+This limit replaces the `SIGSTOP` throttle, which paused new jobs but left
+running compilers holding their memory. Do not run a throttle beside a build.
 
 ## The W2A flow
 
@@ -278,11 +315,18 @@ these deliberate choices:
 
 - **Parallelism defaults to 6 jobs.** This covers `MAKEFLAGS`, `NINJAFLAGS`,
   and the exported `MAX_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
-  `CARGO_BUILD_JOBS`. Builds run in `builds.slice` (32G, no swap), and heavy
-  hipcc units such as PyTorch's CK GEMM kernels peak near 4G each. Override it
-  per build with `enter --setenv ASHP_BUILD_JOBS=N`: 4 for FlashAttention's CK
-  kernels, 8 for TorchVision. Raise a count only after a first run's
-  `memory.peak` stays under 20G.
+  `CARGO_BUILD_JOBS`. Each build has its own
+  [memory limit](#memory-limit-for-builds) and no swap, and heavy
+  hipcc units such as PyTorch's CK GEMM kernels peak near 4G each. Override the
+  count per build with `enter --setenv ASHP_BUILD_JOBS=N`: 4 for
+  FlashAttention's CK kernels, 8 for TorchVision. Jobs times the peak per job
+  must fit the limit: the figure `enter` prints, or `builds.slice`'s
+  `MemoryMax` if that is lower. So 6 such jobs need about 24G. If they do not
+  fit, lower the count. While the limit is below the slice's cap, you can
+  instead wait for more memory to be free, or pass `--memory-max`, which skips
+  the 8 GiB reserve kept for the rest of the host. Raise a count only after a
+  first run's memory peak, as the journal shows it for the build's scope, stays
+  under five eighths of that run's limit (20G of 32G).
 - **ccache is on, with `CCACHE_MAXSIZE=2G`.** `ccache` is therefore a
   torch-chain target. Pass `enter --ccache DIR` to share one cache across
   builds.
@@ -300,13 +344,13 @@ These results are from 2026-09-22, on the torch-chain root. The lock had 423
 packages: 48 from `ashp-w1-staging` and the rest host-version userland. It
 held nothing from `strix-halo-gfx1151`.
 
-The run predates three `probe` changes: `probe` now launches in the capped
-`builds.slice`, its leak scan reads the extracted package instead of the zstd
-archive, and its RUNPATH check resolves `$ORIGIN` against each output's tree.
-A read-only recheck of the recorded run passes the two new checks: the
-extracted package's ELF files and metadata hold none of the probe's host
-paths, and its `readelf` output has no disallowed RUNPATH entry. A GPU rerun
-of `probe` with the current tool is still open.
+The run predates three `probe` changes: `probe` now launches under a memory
+limit of its own in the capped `builds.slice`, its leak scan reads the
+extracted package instead of the zstd archive, and its RUNPATH check resolves
+`$ORIGIN` against each output's tree. A read-only recheck of the recorded run
+passes the two new checks: the extracted package's ELF files and metadata hold
+none of the probe's host paths, and its `readelf` output has no disallowed
+RUNPATH entry. A GPU rerun of `probe` with the current tool is still open.
 
 | Probe | Result |
 | --- | --- |
@@ -512,7 +556,9 @@ output-equivalent to the committed PKGBUILD and was not rebuilt.
 - **Memory:** it ran inside `builds.slice` (32G cap, no swap) as a detached
   user service under the heavy-work lease, with `ASHP_BUILD_JOBS=6`. The
   service's `memory.peak` was 7.8 GiB, with no OOM events. An earlier attempt
-  at 14 jobs, without the slice, drove the host into OOM kills.
+  at 14 jobs, without the slice, drove the host into OOM kills. `enter` now
+  gives each build its own scope, so read the peak of a new run from
+  [that scope](#memory-limit-for-builds), not from the service.
 - **Output:** a 132 MB package. makepkg warned that some binaries reference
   `$srcdir` (embedded build paths) and that `.BUILDINFO` has no installed-package
   list; the root has no pacman database.
