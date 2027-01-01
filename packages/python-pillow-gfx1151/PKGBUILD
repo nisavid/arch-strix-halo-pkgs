@@ -5,7 +5,7 @@
 # Package recipe key: native_wheels
 
 pkgname=python-pillow-gfx1151
-pkgver=12.3.0
+pkgver=13.0.0
 pkgrel=1
 pkgdesc='Python Imaging Library fork rebuilt for Strix Halo gfx1151'
 arch=('x86_64')
@@ -18,11 +18,11 @@ options=()
 provides=(python-pillow)
 conflicts=(python-pillow)
 replaces=()
-source=(https://files.pythonhosted.org/packages/source/p/pillow/pillow-12.3.0.tar.gz)
-sha256sums=(3b8182a766685eaa002637e28b4ec8d6b18819a0c71f579bf0dbaa5830297cce)
+source=(https://files.pythonhosted.org/packages/source/p/pillow/pillow-13.0.0.tar.gz)
+sha256sums=(cdcd1ba258178f7356d74170c9a81ba4eab6a5d55748bc402a5a2a6fe6be3510)
 
 build() {
-  cd "$srcdir/pillow-12.3.0"
+  cd "$srcdir/pillow-13.0.0"
 
   _setup_compiler_env() {
   local _compiler_root="/opt/rocm/lib/llvm/bin"
@@ -66,6 +66,6 @@ build() {
 }
 
 package() {
-  cd "$srcdir/pillow-12.3.0"
+  cd "$srcdir/pillow-13.0.0"
   /usr/bin/python -m installer --destdir="$pkgdir" dist/*.whl
 }
