@@ -4459,8 +4459,8 @@ covered_checks = [{ source_kind = "arch_package", check_id = "arch", latest = "5
 previous_recorded = "48.0.0 / 48.0.0-1"
 latest = "50.0.2"
 discovery_status = "stable_update_available"
-disposition = "tracked"
-disposition_reason = "Tracked from the 2026-10-01 freshness sweep under decision X7: the 2026-09-22 sweep (#136) froze C's version universe (#105, docs/wayfinder/research/c-line-selection-2026-09-22.md), and until C closes out, later drift that is neither a security fix nor a build breakage routes to post-closeout maintenance (#147). cryptography 50.0.2 (2026-09-30) is not in C's regenerated closure: no selected vLLM, Transformers or PyTorch package requires it. It supersedes cryptography-50.0.1-pypi and is refreshed in post-closeout maintenance (#147). 50.0.2 rebuilds the upstream wheels against OpenSSL 4.0.3, adds abi3t wheels for free-threaded CPython 3.15 and later, and moves to PyO3 0.29.2; it adds no security fix. The 2026-09-22 security-exception decision for CVE-2026-69247, which 50.0.0 fixes, carries forward unchanged: the security refresh is routed to post-closeout maintenance (#147) first unless the owner admits it earlier, and the 2026-09-22 exposure review found no installed consumer that decrypts untrusted PKCS#7 messages through cryptography. A new consumer that does would reopen the early-admission question."
+disposition = "rejected"
+disposition_reason = "Superseded by cryptography-51.0.1-pypi, which the owner approved as an early security update (#217)."
 salient_changes = [
   "PyPI cryptography 50.0.2 is available after the local 48.0.0 lane and the previously tracked 50.0.1",
   "Arch python-cryptography reports 50.0.2-1",
@@ -4469,12 +4469,44 @@ salient_changes = [
   "Security-relevant: the installed 48.0.0 is also affected by two advisories fixed in 49.0.0: CVE-2026-69249 (GHSA-jwv3-5hgf-82ww, high), exponential X.509 path building with duplicate self-signed intermediates, and CVE-2026-69248 (GHSA-m2h6-j472-rp4c, medium), wildcard DNS names escaping permittedSubtrees in the verifier. Both affect cryptography.x509.verification users, not the PKCS#7 path reviewed earlier; the owner decides whether the security refresh preempts post-closeout maintenance (#147)",
 ]
 patch_carry_overlap = false
-package_source_update_needed = true
+package_source_update_needed = false
+host_validation_needed = false
+next_gate_kind = "none"
+next_gate_label = "Superseded by cryptography-51.0.1-pypi"
+last_reviewed = "2027-01-01"
+
+[candidates."cryptography-51.0.1-pypi"]
+family = "cryptography"
+packages = ["python-cryptography-gfx1151"]
+source_kind = "pypi"
+check_id = "pypi"
+baseline_source_kind = "arch_package"
+baseline_latest = "51.0.1-1"
+covered_checks = [{ source_kind = "arch_package", check_id = "arch", latest = "51.0.1-1" }]
+previous_recorded = "48.0.0 / 48.0.0-1"
+latest = "51.0.1"
+discovery_status = "stable_update_available"
+disposition = "tracked"
+disposition_reason = "On 2026-12-31 (US time) the owner approved updating cryptography early, ahead of post-closeout maintenance (https://github.com/nisavid/arch-strix-halo-pkgs/issues/147#issuecomment-8290426391). #217 tracks the update. It supersedes cryptography-50.0.2-pypi. 51.0.1-1 is installed and published to the local repository, and its installed checks passed. 51.0.1-2 adds the Python bytecode that 51.0.1-1 lacks; it is built, but neither published nor installed. We keep upstream's default, which accepts ML-DSA in the X.509 verifier: it adds strong algorithms, a certificate still needs a chain to a trusted authority, and every release with all three security fixes has it."
+salient_changes = [
+  "PyPI cryptography 51.0.1 is available after the local 48.0.0 lane and the previously tracked 50.0.2; Arch python-cryptography reports 51.0.1-1",
+  "Security fixes since 48.0.0: 49.0.0 fixes CVE-2026-69249 (GHSA-jwv3-5hgf-82ww) and CVE-2026-69248 (GHSA-m2h6-j472-rp4c) in the X.509 verifier; 50.0.0 fixes CVE-2026-69247 (GHSA-g6cj-pr64-35w5) in PKCS#7 decryption",
+  "New verifier default in 50.0.0: policies from cryptography.x509.verification accept ML-DSA-44, ML-DSA-65, and ML-DSA-87 public keys and signatures, and the Python API has no setting that turns them off",
+  "Slower Diffie-Hellman loading since 49.0.0: loading a finite-field DH public key, on its own or from a certificate or signing request, now runs OpenSSL's full parameter check. Large keys with non-standard parameters can take seconds. That can slow a program that loads untrusted keys; it loosens no check, and every release with all three security fixes has it",
+  "API changes in 49.0.0: ChaCha20 treats the first 4 nonce bytes as a block counter and raises when it would overflow, the deprecated *_KEY_TYPES aliases are gone, and certificates with NULL ECDSA or DSA signature parameters no longer load",
+  "API changes in 50.0.0 and 51.0.0: finite-field Diffie-Hellman and DSA are deprecated, several X.509 parsers are stricter, and hash algorithm objects compare with == but can no longer be dictionary keys",
+  "litellm's proxy extra declares cryptography>=49.0.0,<51.0, which excludes 51.0.1; 48.0.0 was already outside that range",
+  "The build backend is maturin with cffi and setuptools; the package's makedepends named setuptools-rust instead",
+  "The built module needs OpenSSL 4.1 or later. It loads the host's openssl 4.1.1 (libssl.so.4 and libcrypto.so.4), while the installed interpreter's ssl and hashlib modules need the .so.3 pair; both worked in one process",
+  "If pyOpenSSL is ever installed, answer again whether any installed package reaches OpenSSL's own certificate verifier through cryptography's bindings",
+]
+patch_carry_overlap = false
+package_source_update_needed = false
 host_validation_needed = true
 next_gate_kind = "github_issue"
-next_gate_issue = 147
-next_gate_label = "cryptography 50.0.2 not in C's closure; post-closeout maintenance"
-last_reviewed = "2026-10-01"
+next_gate_issue = 217
+next_gate_label = "Publish 51.0.1-2 with repo-add, owner-confirmed install, and installed smokes; after the merge, reconcile the changed host baseline with #106"
+last_reviewed = "2027-01-01"
 
 [candidates."duckdb-1.5.6-pypi"]
 family = "duckdb"

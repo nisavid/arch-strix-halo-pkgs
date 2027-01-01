@@ -5,24 +5,24 @@
 # Package recipe key: rust_wheels
 
 pkgname=python-cryptography-gfx1151
-pkgver=48.0.0
-pkgrel=1
+pkgver=51.0.1
+pkgrel=2
 pkgdesc='Cryptographic recipes and primitives for Python rebuilt for Strix Halo gfx1151'
 arch=('x86_64')
 url=https://github.com/pyca/cryptography
 license=(Apache-2.0 BSD-3-Clause)
 depends=(glibc libgcc openssl python-cffi python-gfx1151)
-makedepends=(cargo python-build python-installer python-setuptools-rust python-wheel rocm-llvm-gfx1151 rust)
+makedepends=(cargo python-build python-installer python-maturin python-setuptools python-wheel rocm-llvm-gfx1151 rust)
 optdepends=()
 options=()
 provides=(python-cryptography)
 conflicts=(python-cryptography)
 replaces=()
-source=(https://files.pythonhosted.org/packages/source/c/cryptography/cryptography-48.0.0.tar.gz)
-sha256sums=(5c3932f4436d1cccb036cb0eaef46e6e2db91035166f1ad6505c3c9d5a635920)
+source=(https://files.pythonhosted.org/packages/source/c/cryptography/cryptography-51.0.1.tar.gz)
+sha256sums=(1f763c5bcb70bd3edcf94ba085ea576de3e1f8ca77703b7c06838a67762d7483)
 
 build() {
-  cd "$srcdir/cryptography-48.0.0"
+  cd "$srcdir/cryptography-51.0.1"
 
   _setup_compiler_env() {
   local _compiler_root="/opt/rocm/lib/llvm/bin"
@@ -50,8 +50,13 @@ build() {
 
   _setup_compiler_env
   local _debug_prefix="/usr/src/debug/python-cryptography-gfx1151"
+  export HOME="$srcdir/.home"
+  export XDG_CACHE_HOME="$srcdir/.cache"
+  export XDG_DATA_HOME="$srcdir/.local/share"
   export CARGO_HOME="$srcdir/.cargo"
-  mkdir -p "$CARGO_HOME"
+  mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$CARGO_HOME"
+  # Use the installed Rust toolchain; a rustup proxy must never download one.
+  export RUSTUP_AUTO_INSTALL=0
   export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$CC"
   export RUSTFLAGS="-C target-cpu=znver5 -C opt-level=3 --remap-path-prefix=$srcdir=${_debug_prefix}"
   unset CFLAGS CXXFLAGS LDFLAGS
@@ -60,11 +65,11 @@ build() {
 }
 
 package() {
-  cd "$srcdir/cryptography-48.0.0"
+  cd "$srcdir/cryptography-51.0.1"
   python -m installer --destdir="$pkgdir" dist/*.whl
 
   local _debug_prefix="/usr/src/debug/python-cryptography-gfx1151"
   find "$pkgdir/usr/lib" -type f -path '*/sboms/*.json' -print0 | while IFS= read -r -d '' _file; do
-    sed -i       -e "s|$srcdir/cryptography-48.0.0|${_debug_prefix}/cryptography-48.0.0|g"       -e "s|$srcdir|${_debug_prefix}|g"       -e "s|/tmp/pkg/src/cryptography-48.0.0|${_debug_prefix}/cryptography-48.0.0|g"       "$_file" 2>/dev/null || true
+    sed -i       -e "s|$srcdir/cryptography-51.0.1|${_debug_prefix}/cryptography-51.0.1|g"       -e "s|$srcdir|${_debug_prefix}|g"       -e "s|/tmp/pkg/src/cryptography-51.0.1|${_debug_prefix}/cryptography-51.0.1|g"       "$_file" 2>/dev/null || true
   done
 }

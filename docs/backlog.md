@@ -21,6 +21,7 @@ execution tickets are:
 - [research branch, draft PR, and worktree reconciliation](https://github.com/nisavid/arch-strix-halo-pkgs/issues/142)
 - [signing and verifiability follow-up](https://github.com/nisavid/arch-strix-halo-pkgs/issues/143)
 - [upstream drift deferred by the generation C version freeze](https://github.com/nisavid/arch-strix-halo-pkgs/issues/147)
+- [cryptography 51.0.1 update](https://github.com/nisavid/arch-strix-halo-pkgs/issues/217)
 - [OTLP trace exporters that fail to import against Arch's split OpenTelemetry packages](https://github.com/nisavid/arch-strix-halo-pkgs/issues/196)
 - [render freshness, patch sentinel and checker follow-ups from the model-closure review](https://github.com/nisavid/arch-strix-halo-pkgs/issues/197)
 

@@ -6,8 +6,8 @@
 - Scaffold template: `rust-wheel-pypi`
 - Recipe build method: `cargo`
 - Upstream repo: `https://github.com/pyca/cryptography`
-- Package version: `48.0.0`
-- Recipe revision: `a1d7a68 (20260427, 16 commits touching recipe path)`
+- Package version: `51.0.1`
+- Recipe revision: `3f15f9f (20260508, 17 commits touching recipe path)`
 - Recipe steps: `31`
 - Recipe dependencies: `cpython`
 - Recorded reference packages: `extra/python-cryptography, cachyos-extra-znver4/python-cryptography`
@@ -27,10 +27,9 @@ cryptography is built with Rust flags:
   RUSTFLAGS="-C target-cpu=znver5 -C opt-level=3"
 This enables full AVX-512 + VAES codegen for Zen 5.
 
-Do NOT add -C lto=thin here without a package-specific setuptools-rust
-validation pass. The Arch-shaped cryptography build uses setuptools-rust
-rather than maturin, so keep LTO policy tied to the declared backend and the
-current upstream build-system metadata.
+Do NOT add -C lto=thin here without a package-specific maturin validation
+pass. Keep LTO policy tied to the declared backend and the current upstream
+build-system metadata.
 
 Rust's linker invokes `cc`, which resolves to the amdclang symlink, but AMD's
 wrapper rejects binaries not prefixed with "amd". The package therefore sets:
@@ -43,7 +42,7 @@ for build scripts do not understand.
 
 ## Scaffold notes
 
-- This follows the recipe's Rust wheel build rules but still needs confirmation of the exact Arch build backend requirements on the current release.
+- This follows the recipe's Rust wheel build rules with the backend that upstream declares: maturin, with cffi and setuptools for the OpenSSL bindings.
 
 ## Intentional Divergences
 
@@ -52,8 +51,8 @@ for build scripts do not understand.
 
 ## Update Notes
 
-- Always confirm the current Arch build backend requirements before updating this package; cryptography regularly changes Rust/setuptools details.
-- Treat any OpenSSL dependency drift in Arch as authoritative unless the recipe provides a concrete reason to diverge.
+- Always confirm the current Arch build backend requirements before updating this package; cryptography regularly changes Rust, maturin, and setuptools details.
+- Treat any OpenSSL dependency drift in Arch as authoritative unless the recipe provides a concrete reason to diverge. The build links the OpenSSL that the default pkg-config path names, so after each build check the NEEDED entries of `_rust.abi3.so` and keep `depends` on the package that owns those libraries: `openssl` for the `.so.4` pair, `openssl-3` for the `.so.3` pair.
 - The package follows the current Arch/PyPI cryptography release and keeps the recipe Rust-wheel compiler lane while the build backend stays compatible with the repo-owned Rust-wheel scaffold.
 
 ## Maintainer Starting Points
