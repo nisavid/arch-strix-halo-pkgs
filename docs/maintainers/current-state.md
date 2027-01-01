@@ -4,6 +4,26 @@ The package, deployment, and live-validation narrative below remains a
 2026-06-15 snapshot. Dated records come first, newest first; older
 reconciliations remain as dated history.
 
+## 2027-01-01 Lemonade Distro Defaults Reduced (Source Only)
+
+`lemonade-server` stays on Lemonade 11.9.0 with its package release set to
+11.9.0-2, and its packaged `defaults.json` now sets only the packaged
+llama.cpp backends and `no_fetch_executables`:
+
+- **Source updated:** the overlay drops `offline`, `auto_update_models`,
+  `max_loaded_models`, and the `--no-mmap` llama.cpp args, and the package
+  drops the `20-no-remote-model-fetch.conf` drop-in. The settings now follow
+  upstream's defaults and the host's `config.json`, and the model endpoints
+  follow the service environment. A host that relied on the packaged
+  `max_loaded_models: -1` must set it in its own `config.json` after the
+  upgrade and before the service restarts. The no-engine-fetch scenario now
+  proves that no backend is fetched; the text scenarios unload their model when
+  done. A host that relied on blocked model downloads must block them itself.
+  See
+  [Lemonade Live Validation](lemonade-live-validation.md#service-configuration-from-119).
+- **Built, published, installed, installed-smoked, live-scenario validated:**
+  not done for this change.
+
 ## 2026-10-16 Freshness Dispositions and Confirming Sweep
 
 The daily metadata sweep adds five candidate records without changing C's

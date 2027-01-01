@@ -22,8 +22,8 @@ work is tracked in issue #138.
 | Pin persistence and startup restore | `lemonade.pins.persistence-startup-restore` |
 | Budget admit and refuse, with APU GTT counted | `lemonade.budget.gtt-admit-refuse` |
 | Pinned and in-use models never displaced | `lemonade.residency.pinned-busy-not-displaced` |
-| Package provenance; no silent downloader, bundled-backend fallback, or foreign or mixed package | `lemonade.provenance.family-no-fallback` |
-| No fetch on `/load`, inference auto-load, or Ollama auto-load: journal, cache-diff, and network evidence, plus a registered but absent model that fails loudly on each path | `lemonade.nofetch.preplaced-load-missing-model` |
+| Package provenance; no backend downloads, bundled-backend fallback, or foreign or mixed package | `lemonade.provenance.family-no-fallback` |
+| No engine fetch on `/load`, inference auto-load, or Ollama auto-load, for a pre-placed model and for a registered one that is absent when the scenario starts: journal, backend-cache, and package-ownership evidence | `lemonade.nofetch.preplaced-load-missing-model` |
 | The service keeps the consumer models `zembed-1` Q4_K_M and `zerank-2` Q8_0 pinned and loaded | `lemonade.pins.service-consumer-pins` |
 | The service answers chat with the pinned qwen35moe user model, and the pin stays loaded with no load error | `lemonade.chat.pinned-user-model.qwen35moe` |
 | Embeddings, both rerankers, and selected-logit | the existing `lemonade.pooling.*` and `lemonade.reranking.zerank-2.selected-logit` scenarios |
@@ -37,10 +37,13 @@ All four text scenarios use the same file:
 SHA-256 against the pinned digest before reporting success. The direct and
 isolated scenarios hash the bound file. The service scenarios require the exact
 `Qwen/Qwen3-0.6B-GGUF:Q8_0` checkpoint and hash the service's resolved main
-file, so the runner must be able to read that file. The Lemonade scenarios also
-compare the backend
-process's executable against `pacman -Qo`, so they fail if Lemonade serves the
-model from anything other than the packaged llama.cpp.
+file, so the runner must be able to read that file.
+
+The Lemonade text scenarios print the backend process's executable
+(`backend_executable`) and the package that owns it (`backend_package`, from
+`pacman -Qo`), and fail unless that package is the selected backend's packaged
+llama.cpp. Each one selects its backend in its own `/load` request, which does
+not set `save_options`, so the host's saved options stay as they were.
 
 ## Loaded-Library Provenance
 
@@ -48,7 +51,7 @@ A packaged executable is not enough: with `backend=rocm`, `lemond` prepends
 cached TheRock library directories to the backend's `LD_LIBRARY_PATH`, so a
 cached runtime can shadow the packaged one. After the completion, while the
 backend `llama-server` is still running, the Lemonade text scenarios and the
-no-fetch pre-placed phase read `/proc/<pid>/maps`. They select every mapped
+no-engine-fetch scenario read `/proc/<pid>/maps`. They select every mapped
 ROCm, HIP, ggml, llama, or mtmd shared object and require:
 
 - none of them lies under `lemond`'s cache `bin/` directory;
@@ -66,8 +69,12 @@ processes; otherwise they fail with `backend_maps_unreadable`.
 ## Scenario Classes
 
 - `mutates-service`: loads and unloads the test model on the running
-  `lemond.service`. It unloads the model on exit if the model was not already
-  resident. It never changes pins or config.
+  `lemond.service`. It never changes pins or config. The text scenarios always
+  unload the test model when they are done, even if it was resident before
+  (`model_unloaded_ok`), and fail if it stays resident. The no-engine-fetch
+  scenario reloads the test model if it was resident before. When no slot is
+  free, loading a test model displaces another unpinned model, which these
+  scenarios neither reload nor report.
   - Exception: the pinned-chat scenario never unloads. Its one service change
     is the chat request's implicit load of a model that is already pinned and
     downloaded, which leaves the pinned model resident as the service intends.
@@ -147,25 +154,63 @@ has to account for it:
   `zz-secrets.conf` placeholder unchanged, so pacman leaves an edited copy in
   place. If the package dropped it, pacman would save an edited copy as
   `zz-secrets.conf.pacsave`, which the glob does not match.
-- **Overrides:** every `EnvironmentFile=` value overrides `Environment=`, so
-  an owner env file that sets `HF_ENDPOINT`, `MODELSCOPE_ENDPOINT`, or
-  `MODEL_ENDPOINT` overrides the blackholes in `20-no-remote-model-fetch.conf`.
-  That is an explicit owner act, not a silent downloader. To override a
-  `LEMONADE_LLAMACPP_*` key, add an owner drop-in under
+- **Overrides:** every `EnvironmentFile=` value overrides `Environment=`. To
+  override a `LEMONADE_LLAMACPP_*` key, add an owner drop-in under
   `/etc/systemd/system/lemond.service.d/` that sorts after `30-`, such as
   `40-llamacpp-override.conf`, with its own `EnvironmentFile=` line. An
   `Environment=` line there does not override a key the package env file
   sets.
-- **Slot limit:** the host runs `max_loaded_models: -1` (unlimited). Pins
-  count toward residency, so with the five owner pins a slot limit of 2
-  refused every new LLM load with 409. The GTT-aware occupancy budget remains
-  the admission bound, and routing-helper pools keep their fixed limit of 1.
-  From 11.9.0, `lemonade-server` ships `-1` in its packaged `defaults.json`,
-  so a new config gets it and a config without the key inherits it.
+- **Distro defaults:** the packaged `defaults.json` sets only
+  `no_fetch_executables: true`, the ROCm llama.cpp backend,
+  `prefer_system: false`, and the packaged `rocm_bin` and `vulkan_bin` paths.
+  `lemond` therefore never downloads a backend, but it does download a
+  registered model that a request names. `offline`, `auto_update_models`,
+  `max_loaded_models`, and the llama.cpp `args` keep upstream's defaults.
+  With `offline` unset, `lemond` also checks the model registries for updates
+  to downloaded models at every start, and updates a model whose own
+  `auto_update` is true. Set `auto_check_model_updates: false` to stop both.
+  11.9.0-1 set `offline: true`, `auto_update_models: false`,
+  `max_loaded_models: -1`, and `--no-mmap`, and pointed the model endpoints at
+  a refused loopback port. After an upgrade from it, a sparse `config.json` no
+  longer inherits those values. Set the ones the host needs after the upgrade
+  and before the service restarts: a value set earlier equals the old packaged
+  default, so the next config write drops it. A full `config.json` that still
+  has them keeps them, because `config.json` overrides the packaged defaults.
+  The model endpoints are environment variables, not `config.json` settings.
+- **Blocking model downloads:** `offline: true` alone is not enough. For model
+  downloads, Lemonade 11.9.0 and v2026.52.0 by default apply it to explicit
+  pulls only, and a request that names a missing model still downloads it
+  (nisavid/lemonade#163). To block the downloads that `lemond` makes itself,
+  point the model endpoints at a refused loopback port in a file under
+  `/etc/lemonade/conf.d/`, such as `/etc/lemonade/conf.d/no-model-fetch.conf`:
+
+  ```sh
+  HF_ENDPOINT=http://127.0.0.1:9
+  MODELSCOPE_ENDPOINT=http://127.0.0.1:9
+  MODEL_ENDPOINT=http://127.0.0.1:9
+  ```
+
+  Set `offline: true` in `config.json` beside it, and restart the service.
+  `lemond` reads the first two variables. The `llama-server` processes that it
+  starts inherit all three, and read `MODEL_ENDPOINT` ahead of `HF_ENDPOINT`.
+
+  These settings do not block FastFlowLM models. When a request names a
+  FastFlowLM model that is not installed, `lemond` runs `flm pull` without
+  checking `offline`, and `flm` 1.0.17 downloads from a built-in Hugging Face
+  address, not from these variables.
+- **Slot limit:** upstream's default is `max_loaded_models: 1`, per model
+  type. Pins count toward residency, so once pinned models fill the limit,
+  `lemond` refuses every new load of that type with 409. A host that pins more
+  than one LLM, or that loads others beside its pins, sets a higher limit or
+  `-1` (unlimited) in its own `config.json`. The GTT-aware occupancy budget is
+  then the admission bound, and routing-helper pools keep their fixed limit of
+  1. `lemonade.pins.service-consumer-pins` and
+  `lemonade.chat.pinned-user-model.qwen35moe` depend on this setting, and the
+  text and no-engine-fetch scenarios need a slot for their test model.
 - **Live-smoke tooling on the 11.9 layout:** `tools/lemonade_live_smoke.py`
   resolves the service's cache dir from the unit's `CacheDirectory=` when
   `lemond` has no positional argument and no `LEMONADE_CACHE_DIR`, so the
-  no-fetch cache diff and the check that loaded libraries do not come from
+  backend-cache diff and the check that loaded libraries do not come from
   the cache's `bin/` watch `/var/cache/lemonade` rather than the drained
   legacy dir. The isolated `lemond` always gets a private `XDG_RUNTIME_DIR`,
   because the 11.9 `lemond` fails at startup without a writable runtime dir
@@ -229,11 +274,11 @@ does not pin the id. Step 2 rejects an override that is not a qwen35 or
 qwen35moe GGUF. Pin and provision that model in the service config before
 the window.
 
-## No-Fetch Evidence
+## No-Engine-Fetch Evidence
 
-On the frozen Lemonade candidate `3d5991033`, `offline: true` does not stop an
-implicit auto-pull. Three request paths download a registered model that is not
-cached before they load it:
+The packaged service may download models but never a backend. Three request
+paths download a registered model that is not cached before they load it, and
+each one also needs an engine to run that model:
 
 | Path | Request the scenario sends | Phase names |
 | --- | --- | --- |
@@ -242,65 +287,77 @@ cached before they load it:
 | Ollama auto-load | `POST /api/chat` (at the server root) naming `<model>:latest`; `lemond` strips `:latest` | `preplaced_ollama`, `missing_ollama` |
 
 `lemonade.nofetch.preplaced-load-missing-model` runs each path twice against
-the service: once for a registered but absent model and once for the
-pre-placed test GGUF. The three missing phases run first, then the three
-pre-placed phases. Each phase collects three kinds of evidence and prints its
-own markers, prefixed with the phase name:
+the service: once for a registered model that is absent when the scenario
+starts and once for the pre-placed test GGUF. The three missing phases run
+first, then the three pre-placed phases. Every phase fails on any sign of an
+engine fetch, and prints its own markers, prefixed with the phase name:
 
 - Journal: `journalctl -u lemond.service` over the phase window. The window
   must show a line naming the phase's model, which proves that the journal is
-  readable. In a pre-placed phase, the window must contain no download or
-  install lines. In a missing phase, a download line is the blackholed attempt
-  and is recorded, not failed, until the upstream offline refusal lands (see
-  below).
+  readable. It must contain no engine download or install line
+  (`<phase>_no_engine_fetch_log_ok`). Lines that match `lemond`'s known
+  model-download messages are counted
+  (`<phase>_model_download_log_lines`) and allowed. Any other line with a known
+  download, install, or pull word counts as an engine fetch. The one exception
+  is the bare `Installing <recipe>:<backend>`, which `lemond` logs at debug
+  level on every load, before it checks for an installed backend. A message
+  with none of the known words is not detected, so compare the patterns in
+  `tools/lemonade_live_smoke.py` with `lemond`'s log messages when the packaged
+  release changes. The scenario works at log level info or debug. Run it while
+  no other client uses the service: at debug level, `lemond` also logs text
+  from requests and replies, such as tool descriptions, and a known word there
+  counts as an engine fetch.
 - Journal window: the six windows are contiguous and bounded by journal
   cursors, not timestamps. The first window starts after the newest entry when
   the scenario's first phase begins. Each later window starts at the previous
   window's end cursor, so every journal line is charged to exactly one phase.
-  A window closes once the phase's own line has landed. The last missing
-  window and the last pre-placed window then stay open until the journal has
-  been quiet for a settle period (three seconds by default), for at most the
-  journal timeout (ten seconds by default) after the phase's own line. A line that lands after its own window closed
-  is charged to the next phase. Because the missing phases run first and the
-  last one settles, a late attempt from a missing phase can only land in a
-  later missing window, where it is recorded, or in a pre-placed window, where
-  it fails the scenario. A late line from a pre-placed phase can never be
-  recorded as an allowed attempt.
-- Caches: the model cache and the backend cache (`<cache dir>/bin`) are listed
-  before and after the phase. Every path, type, size, mtime, and symlink target
-  must match. The model cache path comes from the service's `/system-info`
-  `model_storage.path`. The cache dir comes from `lemond`'s positional
-  argument, then `LEMONADE_CACHE_DIR`, then the unit's `CacheDirectory=` (read
-  with `systemctl show -p CacheDirectory --value`; a relative value is under
-  `/var/cache`), then the service user's `~/.cache/lemonade`. The 11.7 unit
-  sets no `CacheDirectory=`, so it falls through to the last.
-- Network: `ss -tanp` is sampled throughout the phase, including its settle
-  period. No socket owned by `lemond` or its children may have a non-loopback
-  peer. In the pre-placed
-  phases, none may connect to the download blackhole's port either.
-  Connections accepted on one of `lemond`'s listening ports are client
-  traffic, such as LAN consumers, and are ignored.
+  A window closes once the phase's own line has landed. The last window then
+  stays open until the journal has been quiet for a settle period (three
+  seconds by default), for at most the journal timeout (ten seconds by
+  default) after the phase's own line. A line that lands after its own window
+  closed is charged to the next phase, where an engine line still fails the
+  scenario.
+- Backend cache: `<cache dir>/bin` is listed once before the first phase and
+  again after each phase. Every path, type, size, mtime, and symlink target
+  must match the first listing
+  (`<phase>_backend_cache_unchanged_ok`). The cache dir comes from `lemond`'s
+  positional argument, then `LEMONADE_CACHE_DIR`, then the unit's
+  `CacheDirectory=` (read with `systemctl show -p CacheDirectory --value`; a
+  relative value is under `/var/cache`), then the service user's
+  `~/.cache/lemonade`. The 11.7 unit sets no `CacheDirectory=`, so it falls
+  through to the last.
+- Engine: when a request is served, one of the two packaged llama.cpp packages
+  must own the backend process's executable (`<phase>_backend_package_ok`; the
+  `preplaced_load` phase prints the text scenario's `backend_package_ok`).
 
-The pre-placed phases are strict. `preplaced_load` loads and completes with
-the test GGUF, using the same checks as the text scenario. `preplaced_inference`
-and `preplaced_ollama` must auto-load the model: the request must succeed and
-leave the model resident, and each prints `<phase>_autoload_ok`. Any download
-or install line, cache change, non-loopback connection, or blackhole connect
-fails the phase. Every path must really auto-load, so the scenario unloads the
-test model after each pre-placed phase. When the model was resident before the
-scenario, it is unloaded before the pre-placed phases and reloaded with its
-previous recipe options once they finish; only then does the scenario print
-`preplaced_residency_restored`, so the catalog does not assert that marker.
-If that reload fails after the pre-placed phases passed, the scenario fails.
-The reload fails when the model is not resident afterward, or when its `/load`
-or `/health` request raises, for example because `lemond` restarted. If a
-pre-placed phase already failed, the scenario prints
-`preplaced_residency_restore_failed: ...` and reports the phase's own failure,
-so the restore error never hides the no-fetch evidence.
+The scenario does not watch `lemond`'s network connections. With model
+downloads allowed, a remote connection no longer shows that an engine was
+fetched.
 
-The missing phases need a model the candidate registers but has not
+The pre-placed phases may not pass on a downloaded model. `preplaced_load`
+runs the same checks as the text scenario, including the exact checkpoint, the
+file's SHA-256, and the loaded libraries. `preplaced_inference` and
+`preplaced_ollama` first require that the service still reports that model as
+downloaded (`<phase>_model_provisioned_ok`), because `lemond` downloads only a
+model that is not. They must then auto-load it: the request must succeed and
+leave the model resident (`<phase>_autoload_ok`). Every path must really
+auto-load, so the scenario unloads the model after each phase that loaded it
+and fails if the model stays resident (`<phase>_model_unloaded_ok`; the
+`preplaced_load` phase prints the text scenario's `model_unloaded_ok`).
+
+When the model was resident before the scenario, it is unloaded before the
+pre-placed phases and reloaded with its previous recipe options once they
+finish; only then does the scenario print `preplaced_residency_restored`, so
+the catalog does not assert that marker. If that reload fails after every
+phase passed, the scenario fails. The reload fails when the model is not
+resident afterward, or when its `/load` or `/health` request raises, for
+example because `lemond` restarted. If a phase already failed, the scenario
+prints `preplaced_residency_restore_failed: ...` and reports the phase's own
+failure, so the restore error never hides the evidence.
+
+The missing phases need a model that the service registers but has not
 downloaded. The default is `Tiny-Test-Model-GGUF`, a small `llamacpp` model in
-the candidate's built-in catalog. A host may already have it, so the id is
+the built-in catalog. A host may already have it, so the id is
 chosen per host at run time: pass `--missing-model <id>` to
 `tools/lemonade_live_smoke.py nofetch`, or set
 `LEMONADE_NOFETCH_MISSING_MODEL=<id>` in the environment of
@@ -309,40 +366,45 @@ does not pin the id. To pick one before the run, list the registered models
 with `GET /api/v1/models?show_all=true` and choose a small `llamacpp` entry
 that reports `downloaded: false`. Before anything is loaded, `GET
 /api/v1/models/<id>` must return a status below 400
-(`missing_model_registered_ok`), so each phase really reaches the offline
+(`missing_model_registered_ok`), so each phase really reaches the
 download path, and it must report `downloaded: false`
-(`missing_model_absent_ok`). A missing phase passes when all of these hold:
+(`missing_model_absent_ok`).
 
-- the request fails loudly, with status >= 400 or an explicit error, and the
-  model does not become resident (`<phase>_refused_ok`);
-- the model and backend caches are unchanged; and
-- `lemond` and its children made no non-loopback connection.
+What happens to the missing model itself is recorded, not judged:
 
-The blackhole stops the bytes, but the attempt is logged, for example as
-`Model not cached, downloading from Hugging Face...`. Under the lead's ruling
-for #138, a logged, blackholed attempt in a missing phase is an observation,
-not a failure. The phase prints `<phase>_blackholed_fetch_attempt_recorded`
-with the log-line and blackhole connect counts. Each phase prints either that
-marker or `<phase>_no_fetch_log_ok`, never both. When the fork refuses these requests offline
-(nisavid/lemonade#155), the missing phases print `<phase>_no_fetch_log_ok`
-again, and the recorded marker disappears.
+- `<phase>_model_downloaded_before` says whether the model was already
+  downloaded when the phase started.
+- `<phase>_served` means that the service has the model and served it. The
+  scenario checks the engine and then unloads the model.
+- `<phase>_refusal` gives the error, for example when the host has no network
+  or [blocks model downloads](#service-configuration-from-119). If the request
+  failed after the model had loaded, the scenario still checks the engine and
+  unloads the model.
 
-Preconditions are checked before anything is loaded. The service config must
-have `offline` and `no_fetch_executables` set to true. `HF_ENDPOINT` and
-`MODELSCOPE_ENDPOINT` must both name loopback endpoints. `ss -p` must be able
-to attribute the service's listening socket to `lemond`.
+The first path that downloads the model leaves it in the model cache, so the
+later missing phases start from the downloaded copy, and the scenario prints
+`missing_model_left_downloaded <id>` after them. Only a phase that started
+without the model tested an absent one. Where the host blocks model
+downloads, all three do. The scenario never deletes the model: `lemond`'s
+delete request can remove a whole Hugging Face repository directory, including
+files the host put there itself. Delete the model by hand, or pick another
+one, before the next run; otherwise that run stops with
+`missing_model_present`.
+
+Before anything is loaded, the service config must have
+`no_fetch_executables` set to true (`engine_fetch_disabled_ok`).
 
 Output never names a cache path or another host-specific path. Evidence is
-reported as counts. In the no-fetch scenario's refusal and auto-load failure
-text, a path under the model cache, the backend cache, or the cache dir becomes
-`<model_cache>`, `<backend_cache>`, or `<lemonade_cache>`. Every other printed
-refusal, client error, and command error, and the one-line `error:` report that
-replaces a traceback when a check fails, turns any absolute path into `<path>`.
-The only absolute paths printed are package-owned `/usr/bin` paths, such as
-`/usr/bin/lemond` in the provenance scenario. The provenance scenario names an
-altered or unreadable package file by its path inside the package archive, such
-as `etc/default/lemond`, which comes from the package's own
-file list rather than the host layout.
+reported as counts. In the no-engine-fetch scenario's refusal and auto-load
+failure text, a path under the backend cache or the cache dir becomes
+`<backend_cache>` or `<lemonade_cache>`, and any other absolute path becomes
+`<path>`. Every other printed refusal, client error, and command error, and the
+one-line `error:` report that replaces a traceback when a check fails, turns
+any absolute path into `<path>`. The only absolute paths printed are
+package-owned `/usr/bin` paths, such as `/usr/bin/lemond` in the provenance
+scenario. The provenance scenario names an altered or unreadable package file
+by its path inside the package archive, such as `etc/default/lemond`, which
+comes from the package's own file list rather than the host layout.
 
 All of these scenarios carry `validation-window`. Broad selections skip them,
 so select them explicitly:
@@ -369,22 +431,19 @@ selection. `--scenario <id>` always selects the named scenario.
 
   The text scenarios fail with `model_not_provisioned` rather than let a load
   download the model.
-- The no-fetch scenario requires `HF_ENDPOINT`, `MODELSCOPE_ENDPOINT`, and
-  `MODEL_ENDPOINT` to name a loopback blackhole, as the packaged
-  `20-no-remote-model-fetch.conf` sets them. Because an owner env file
-  overrides that drop-in's `Environment=` lines, the precondition reads the
-  effective values from the running `lemond`'s `/proc/<MainPID>/environ`, and
-  reads only those three keys. It prints `endpoint_blackhole_source effective`
-  and fails when an owner override moved any of them off loopback. Only when
-  that file is unreadable does it fall back to the unit's `Environment=` from
-  `systemctl show`, and print `endpoint_blackhole_source unit_config`; that
-  fallback cannot see an env-file override. Run the scenario as root: it
-  needs to read the system journal, the service's model and backend caches,
-  and the process owner of `lemond`'s sockets in `ss -p`, and a root run also
-  reads the effective values.
+- The no-engine-fetch scenario downloads the missing model (about 0.2 GB for
+  the default) unless the host
+  [blocks model downloads](#service-configuration-from-119). Remove it after
+  the run, as described in
+  [No-Engine-Fetch Evidence](#no-engine-fetch-evidence). Run the
+  scenario as root: it needs to read the system journal, the service's backend
+  cache, and the memory map of its backend process.
 - Pre-place the consumer models `user.zembed-1-Q4_K_M-GGUF-Q4_K_M` and
   `zerank-2-GGUF` (`mradermacher/zerank-2-GGUF:Q8_0`), and pin them in the
-  service config. The consumer-pins scenario only reads them.
+  service config. The consumer-pins scenario only reads them. Set
+  `max_loaded_models` in the service config high enough for the host's pins
+  and the test models (see the slot limit under
+  [Service Configuration From 11.9](#service-configuration-from-119)).
 - For the pinned-chat scenario, pre-place and pin the host's qwen35moe chat
   model, and name it with `LEMONADE_PINNED_CHAT_MODEL` when it is not the
   default id.
@@ -393,9 +452,10 @@ selection. `--scenario <id>` always selects the named scenario.
   `LEMONADE_ADMIN_API_KEY` or `LEMONADE_ADMIN_API_KEY_FILE`; if neither is
   set, the regular key is used. A `*_FILE` variable can name a systemd
   credential. Never put keys or credential paths in scenario files.
-- The provenance scenario expects the service config to have `offline` and
-  `no_fetch_executables` set to true. It also expects `llamacpp.rocm_bin` and
-  `llamacpp.vulkan_bin` to be absolute paths owned by the packaged backends.
+- The provenance scenario expects the service config to have
+  `no_fetch_executables` set to true, and accepts any `offline` value. It also
+  expects `llamacpp.rocm_bin` and `llamacpp.vulkan_bin` to be absolute paths
+  owned by the packaged backends.
 - The provenance scenario fails on any file that `pacman -Qkk` reports altered
   in a Lemonade family package, including ownership drift on a packaged
   directory such as `/etc/lemonade`. The one exception is a backup file that

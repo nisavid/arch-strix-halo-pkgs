@@ -104,7 +104,7 @@ value = "offloaded (\\d+)/\\1 layers to GPU"
 
 [[scenario]]
 id = "lemonade.llamacpp.rocm.qwen3-0.6b-q8-0.completion"
-summary = "The Lemonade service completes text with the same GGUF on the packaged HIP llama.cpp backend, and every ROCm/HIP/ggml/llama shared object the backend maps comes from a repo package"
+summary = "The Lemonade service completes text with the same GGUF on the packaged HIP llama.cpp backend, every ROCm/HIP/ggml/llama shared object the backend maps comes from a repo package, and the model is unloaded when done"
 tags = [
   "live-validation",
   "validation-window",
@@ -154,6 +154,10 @@ value = "model_sha256_ok"
 [[scenario.then.assert]]
 kind = "stdout.contains"
 value = "model_provisioned_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "backend_executable "
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
@@ -171,9 +175,13 @@ value = "completion_ok"
 kind = "stdout.contains"
 value = "backend_libraries_repo_owned_ok"
 
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "model_unloaded_ok"
+
 [[scenario]]
 id = "lemonade.llamacpp.vulkan.qwen3-0.6b-q8-0.completion"
-summary = "The Lemonade service completes text with the same GGUF on the packaged Vulkan llama.cpp backend, and every ROCm/HIP/ggml/llama shared object the backend maps comes from a repo package"
+summary = "The Lemonade service completes text with the same GGUF on the packaged Vulkan llama.cpp backend, every ROCm/HIP/ggml/llama shared object the backend maps comes from a repo package, and the model is unloaded when done"
 tags = [
   "live-validation",
   "validation-window",
@@ -226,6 +234,10 @@ value = "model_provisioned_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
+value = "backend_executable "
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
 value = "backend_package llama.cpp-vulkan-gfx1151"
 
 [[scenario.then.assert]]
@@ -239,6 +251,10 @@ value = "completion_ok"
 [[scenario.then.assert]]
 kind = "stdout.contains"
 value = "backend_libraries_repo_owned_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "model_unloaded_ok"
 
 [[scenario]]
 id = "lemonade.lifecycle.restart-config-hip-discovery"
@@ -415,7 +431,7 @@ value = "idle_displacement_control_ok"
 
 [[scenario]]
 id = "lemonade.provenance.family-no-fallback"
-summary = "All five Lemonade family packages come from the local repo with one packager, own the service and backend binaries, and the service is offline with no bundled-backend fallback"
+summary = "All five Lemonade family packages come from the local repo with one packager, own the service and backend binaries, and the service may not fetch backend executables and has no bundled-backend fallback"
 tags = ["live-validation", "validation-window", "lemonade", "provenance", "read-only"]
 
 [scenario.given]
@@ -453,7 +469,7 @@ value = "package_files_unaltered_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
-value = "offline_config_ok"
+value = "engine_fetch_disabled_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
@@ -461,7 +477,7 @@ value = "no_bundled_backend_ok"
 
 [[scenario]]
 id = "lemonade.nofetch.preplaced-load-missing-model"
-summary = "On each implicit auto-pull path (/load, OpenAI-style inference auto-load, Ollama auto-load), a pre-placed GGUF loads without fetching, and a registered but absent model fails loudly with unchanged model and backend caches and no remote connection from lemond; a logged, blackholed attempt is recorded"
+summary = "On each implicit auto-pull path (/load, OpenAI-style inference auto-load, Ollama auto-load), lemond downloads and installs no backend and serves only from a packaged llama.cpp, for a pre-placed GGUF and for a registered model that is absent when the scenario starts, whose own download or refusal is recorded"
 tags = [
   "live-validation",
   "validation-window",
@@ -505,15 +521,7 @@ value = 0
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
-value = "offline_config_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "endpoint_blackhole_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "network_attribution_ok"
+value = "engine_fetch_disabled_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
@@ -525,7 +533,39 @@ value = "missing_model_absent_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
+value = "missing_load_no_engine_fetch_log_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "missing_load_backend_cache_unchanged_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "missing_inference_no_engine_fetch_log_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "missing_inference_backend_cache_unchanged_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "missing_ollama_no_engine_fetch_log_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "missing_ollama_backend_cache_unchanged_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
 value = "model_sha256_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.regex"
+value = "^model_provisioned_ok$"
+
+[[scenario.then.assert]]
+kind = "stdout.regex"
+value = "^backend_package_ok$"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
@@ -537,11 +577,7 @@ value = "backend_libraries_repo_owned_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
-value = "preplaced_load_no_fetch_log_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "preplaced_load_model_cache_unchanged_ok"
+value = "preplaced_load_no_engine_fetch_log_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
@@ -549,7 +585,15 @@ value = "preplaced_load_backend_cache_unchanged_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
-value = "preplaced_load_no_remote_connection_ok"
+value = "preplaced_inference_model_provisioned_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "preplaced_inference_backend_package_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "preplaced_inference_model_unloaded_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
@@ -557,11 +601,7 @@ value = "preplaced_inference_autoload_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
-value = "preplaced_inference_no_fetch_log_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "preplaced_inference_model_cache_unchanged_ok"
+value = "preplaced_inference_no_engine_fetch_log_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
@@ -569,7 +609,15 @@ value = "preplaced_inference_backend_cache_unchanged_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
-value = "preplaced_inference_no_remote_connection_ok"
+value = "preplaced_ollama_model_provisioned_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "preplaced_ollama_backend_package_ok"
+
+[[scenario.then.assert]]
+kind = "stdout.contains"
+value = "preplaced_ollama_model_unloaded_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
@@ -577,11 +625,7 @@ value = "preplaced_ollama_autoload_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
-value = "preplaced_ollama_no_fetch_log_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "preplaced_ollama_model_cache_unchanged_ok"
+value = "preplaced_ollama_no_engine_fetch_log_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
@@ -589,60 +633,11 @@ value = "preplaced_ollama_backend_cache_unchanged_ok"
 
 [[scenario.then.assert]]
 kind = "stdout.contains"
-value = "preplaced_ollama_no_remote_connection_ok"
+value = "no_engine_fetch_ok"
 
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_load_refused_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_load_model_cache_unchanged_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_load_backend_cache_unchanged_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_load_no_remote_connection_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_inference_refused_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_inference_model_cache_unchanged_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_inference_backend_cache_unchanged_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_inference_no_remote_connection_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_ollama_refused_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_ollama_model_cache_unchanged_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_ollama_backend_cache_unchanged_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "missing_ollama_no_remote_connection_ok"
-
-[[scenario.then.assert]]
-kind = "stdout.contains"
-value = "no_fetch_ok"
-
+# This check depends on the host's max_loaded_models. The package leaves it at
+# upstream's default of 1 per model type, and pins count toward it, so a host
+# that keeps more pinned models of one type loaded must raise it in config.json.
 [[scenario]]
 id = "lemonade.pins.service-consumer-pins"
 summary = "The running service reports the zembed-1 Q4_K_M and zerank-2 Q8_0 consumer models as pinned, loaded, and free of pin load errors"
@@ -687,7 +682,9 @@ value = "service_pins_ok"
 # from the model's GGUF before chatting and fails unless it is qwen35 or
 # qwen35moe, or when it cannot read it. It is mutates-service only because the
 # chat request implicitly loads that already-pinned, downloaded model when it is
-# not resident; it never unloads, pins, unpins, or changes config.
+# not resident; it never unloads, pins, unpins, or changes config. That load
+# also depends on the host's max_loaded_models: with other pinned LLMs loaded
+# and no free slot, lemond refuses it.
 [[scenario]]
 id = "lemonade.chat.pinned-user-model.qwen35moe"
 summary = "The service answers a chat request with the pinned qwen35 or qwen35moe user model, whose backend receives the merged --chat-template-kwargs JSON with preserve_thinking true, and the pin then reports loaded with no load_error"

@@ -1700,22 +1700,37 @@ def test_lemonade_live_validation_scenarios_are_gated_and_share_one_gguf():
 
     nofetch = by_id["lemonade.nofetch.preplaced-load-missing-model"].definition
     markers = {item["value"] for item in nofetch["then"]["assert"] if item["kind"] == "stdout.contains"}
-    # Each implicit auto-pull path runs for the pre-placed and the missing model.
+    # Each implicit auto-pull path runs for the pre-placed and the missing model,
+    # and neither may fetch an engine.
     for path in ("load", "inference", "ollama"):
         for phase in (f"preplaced_{path}", f"missing_{path}"):
-            for evidence in ("model_cache_unchanged", "backend_cache_unchanged", "no_remote_connection"):
-                assert f"{phase}_{evidence}_ok" in markers
-        # The missing phases record a logged, blackholed attempt instead of failing on it.
-        assert f"preplaced_{path}_no_fetch_log_ok" in markers
-        assert f"missing_{path}_no_fetch_log_ok" not in markers
-        assert f"missing_{path}_refused_ok" in markers
-    assert {"preplaced_inference_autoload_ok", "preplaced_ollama_autoload_ok"} <= markers
+            assert f"{phase}_no_engine_fetch_log_ok" in markers
+            assert f"{phase}_backend_cache_unchanged_ok" in markers
+    # A model download is allowed, so no marker depends on how the missing model fared.
+    assert not any("refus" in marker or "served" in marker or "model_cache" in marker for marker in markers)
+    # The scenario may not pass on a downloaded model or another engine.
+    assert "model_sha256_ok" in markers
+    # The auto-load phases print these two markers with a phase prefix, so match whole lines.
+    whole_lines = {item["value"] for item in nofetch["then"]["assert"] if item["kind"] == "stdout.regex"}
+    assert {"^model_provisioned_ok$", "^backend_package_ok$"} <= whole_lines
+    for path in ("inference", "ollama"):
+        for evidence in ("model_provisioned", "backend_package", "model_unloaded", "autoload"):
+            assert f"preplaced_{path}_{evidence}_ok" in markers
     assert {
-        "endpoint_blackhole_ok",
-        "network_attribution_ok",
+        "engine_fetch_disabled_ok",
         "missing_model_registered_ok",
         "missing_model_absent_ok",
+        "no_engine_fetch_ok",
     } <= markers
+    for backend, package in (("rocm", "llama.cpp-hip-gfx1151"), ("vulkan", "llama.cpp-vulkan-gfx1151")):
+        text = by_id[f"lemonade.llamacpp.{backend}.qwen3-0.6b-q8-0.completion"].definition
+        text_markers = {item["value"] for item in text["then"]["assert"] if item["kind"] == "stdout.contains"}
+        assert {
+            "backend_executable ",
+            f"backend_package {package}",
+            "backend_package_ok",
+            "model_unloaded_ok",
+        } <= text_markers
     for scenario_id in (
         "lemonade.llamacpp.rocm.qwen3-0.6b-q8-0.completion",
         "lemonade.llamacpp.vulkan.qwen3-0.6b-q8-0.completion",

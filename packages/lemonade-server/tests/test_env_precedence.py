@@ -2,9 +2,9 @@
 
 The PKGBUILD's 30-env-files.conf drop-in replaces upstream's single
 EnvironmentFile=-/etc/default/lemond with the full list. These tests replay
-upstream's line, the drop-in's lines, and the blackhole Environment= line in a
-transient user unit, against temporary files that stand in for the real
-paths, and read the resulting environment back with /usr/bin/env.
+upstream's line and the drop-in's lines in a transient user unit, against
+temporary files that stand in for the real paths, and read the resulting
+environment back with /usr/bin/env.
 """
 
 from pathlib import Path
@@ -19,7 +19,6 @@ PKGBUILD = Path(__file__).resolve().parents[1] / "PKGBUILD"
 ENV_FILES_DROPIN = "/usr/lib/systemd/system/lemond.service.d/30-env-files.conf"
 LLAMACPP_ENV = "/usr/lib/lemonade/llamacpp-gfx1151.env"
 UPSTREAM_ENV_FILE_LINE = "EnvironmentFile=-/etc/default/lemond"
-BLACKHOLE = "http://127.0.0.1:9"
 SYSTEMD_RUN = ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--quiet"]
 
 
@@ -73,7 +72,7 @@ def _service_env(tmp_path, *, conf_d, default, extra=()):
         for line in _heredoc(ENV_FILES_DROPIN).splitlines()
         if line.startswith("EnvironmentFile=")
     ]
-    properties = [f"Environment=HF_ENDPOINT={BLACKHOLE}", UPSTREAM_ENV_FILE_LINE, *dropin]
+    properties = [UPSTREAM_ENV_FILE_LINE, *dropin]
     argv = [*SYSTEMD_RUN]
     for prop in properties:
         argv += ["-p", stand_in(prop)]
@@ -101,7 +100,6 @@ def service_env(tmp_path):
         default=(
             "SHARED_KEY=default\n"
             "LEMONADE_LLAMACPP_ROCM_BIN=/stale/default/llama-server\n"
-            "HF_ENDPOINT=http://owner.invalid\n"
         ),
     )
 
@@ -123,11 +121,6 @@ def test_the_package_env_file_overrides_a_stale_llamacpp_key(service_env):
     assert service_env["LEMONADE_LLAMACPP_ROCM_BIN"] == package["LEMONADE_LLAMACPP_ROCM_BIN"]
     for key, value in package.items():
         assert service_env[key] == value
-
-
-def test_an_owner_env_file_overrides_the_blackhole_environment(service_env):
-    # Overriding a blackhole takes an explicit owner edit; nothing is silent.
-    assert service_env["HF_ENDPOINT"] == "http://owner.invalid"
 
 
 def test_only_an_owner_env_file_overrides_the_package_env_file(tmp_path):
