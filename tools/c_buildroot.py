@@ -20,7 +20,8 @@ Subcommands:
   add       extract built package files into an existing root
   remove    delete a package's files from the root (e.g. a replaced stand-in)
   publish   copy built package files into a local repo and run repo-add
-  enter     run a command inside the root with bubblewrap (ROOT [flags] -- CMD...)
+  enter     run a command inside the root with bubblewrap, under a memory
+            limit of its own (ROOT [flags] -- CMD...)
   verify    check root ownership, forbidden sources, the ROCm version and
             that every ELF's DT_NEEDED entries resolve inside the root
   probe     build and run the HIP/CMake/makepkg no-leak probes in the root
@@ -749,27 +750,52 @@ def bwrap_args(root: Path, opts: EnterOptions) -> list[str]:
     return args
 
 
-# `enter` and `probe` run builds only inside the host's memory-capped build
-# slice. The host's makepkg and ninja shims cannot see into the bubblewrap
-# root, so the whole bwrap invocation is launched in the slice, and every
-# compiler inside it inherits the cap and the raised OOM score. The short
-# post-install ldconfig and update-ca-trust runs of populate, add and remove
-# are not builds and go through run_in_root outside the slice.
+# `enter` and `probe` run each build in a new systemd scope of its own under the
+# host's memory-capped build slice. The scope carries a memory limit, no swap and
+# OOMPolicy=kill, so a build that outgrows the limit is killed as a whole, while
+# the process that launched it stays in its own cgroup. The host's makepkg and
+# ninja shims cannot see into the bubblewrap root, so the whole bwrap invocation
+# is launched in the scope, and every compiler inside it inherits the limit and
+# the raised OOM score. The short post-install ldconfig and update-ca-trust runs
+# of populate, add and remove are not builds and go through run_in_root.
 BUILD_SLICE = "builds.slice"
 BUILD_OOM_SCORE_ADJ = "500"
+GIB = 1 << 30
+# The default limit leaves this much of the memory available at launch to the
+# rest of the host, and a build is not started with less than the minimum.
+HOST_RESERVE = 8 * GIB
+MIN_BUILD_LIMIT = 2 * GIB
+SIZE_RE = re.compile(r"([0-9]+)([KMGT]?)")
 
 
-def current_cgroup(proc_cgroup: Path = Path("/proc/self/cgroup")) -> str:
-    """The cgroup v2 path of this process, such as /user.slice/.../builds.slice/run-x.scope."""
-    for line in proc_cgroup.read_text().splitlines():
-        hierarchy, _, path = line.partition("::")
-        if hierarchy == "0":
-            return path
-    raise BuildRootError(f"no cgroup v2 entry in {proc_cgroup}")
+def parse_size(text: str) -> int:
+    """Bytes in SIZE, a positive integer with an optional K, M, G or T (powers of 1024)."""
+    m = SIZE_RE.fullmatch(text)
+    if not m or int(m.group(1)) == 0:
+        raise argparse.ArgumentTypeError(f"not a memory size such as 24G: {text!r}")
+    return int(m.group(1)) << 10 * " KMGT".index(m.group(2) or " ")
 
 
-def require_build_slice(runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> None:
-    """Refuse to build unless the build slice is loaded with a finite MemoryMax.
+def available_memory(meminfo: Path = Path("/proc/meminfo")) -> int:
+    """The kernel's MemAvailable estimate, in bytes."""
+    for line in meminfo.read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) * 1024
+    raise BuildRootError(f"no MemAvailable in {meminfo}; pass --memory-max")
+
+
+def default_memory_limit(available: int, slice_max: int) -> int:
+    """The limit for one build, from the memory available now and the slice's own cap."""
+    spare = available - HOST_RESERVE
+    if spare < MIN_BUILD_LIMIT:
+        raise BuildRootError(
+            f"only {available >> 20} MiB of memory is available; a build needs "
+            f"{(HOST_RESERVE + MIN_BUILD_LIMIT) >> 20} MiB. Free memory or pass --memory-max")
+    return min(spare, slice_max)
+
+
+def require_build_slice(runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> int:
+    """The build slice's MemoryMax; refuse to build unless it is loaded with a finite one.
 
     `systemd-run --slice=` would otherwise create an uncapped transient slice.
     """
@@ -780,20 +806,26 @@ def require_build_slice(runner: Callable[..., subprocess.CompletedProcess] = sub
         raise BuildRootError(f"{BUILD_SLICE} is not loaded; the host memory guards are not live")
     if props.get("MemoryMax", "infinity") in ("", "infinity"):
         raise BuildRootError(f"{BUILD_SLICE} has no MemoryMax; refusing to build without a memory cap")
+    return int(props["MemoryMax"])
 
 
-def slice_wrapped(args: Sequence[str], *, cgroup: str | None = None,
-                  runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> list[str]:
-    """Wrap a bwrap command so it runs in the build slice with a raised OOM score.
+def slice_wrapped(args: Sequence[str], *, memory_max: int | None = None,
+                  runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+                  meminfo: Path = Path("/proc/meminfo")) -> list[str]:
+    """Wrap a bwrap command so it runs in its own memory-limited scope in the build slice.
 
-    Inside the slice already, only choom is added; otherwise a new scope is
-    started in the slice.
+    MEMORY_MAX overrides the default limit. A caller that is already in the
+    slice gets a new scope too, so the build never shares its cgroup.
     """
-    require_build_slice(runner)
-    choom = ["choom", "-n", BUILD_OOM_SCORE_ADJ, "--", *args]
-    if BUILD_SLICE in (current_cgroup() if cgroup is None else cgroup).split("/"):
-        return choom
-    return ["systemd-run", "--user", "--scope", f"--slice={BUILD_SLICE}", *choom]
+    slice_max = require_build_slice(runner)
+    limit = memory_max
+    if limit is None:
+        limit = default_memory_limit(available_memory(meminfo), slice_max)
+    print(f"memory limit for this build: {limit >> 20} MiB", file=sys.stderr, flush=True)
+    # Without --expand-environment=no, systemd-run rewrites $VAR in the command.
+    return ["systemd-run", "--user", "--scope", f"--slice={BUILD_SLICE}", "--expand-environment=no",
+            "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill",
+            "--", "choom", "-n", BUILD_OOM_SCORE_ADJ, "--", *args]
 
 
 def run_in_root(root: Path, cmd: Sequence[str], opts: EnterOptions | None = None, *, rw: bool = False,
@@ -1361,7 +1393,8 @@ def _enter_opts(a: argparse.Namespace) -> EnterOptions:
 
 def cmd_enter(a: argparse.Namespace) -> int:
     cmd = a.command or ["bash"]
-    args = slice_wrapped(bwrap_args(Path(a.root).absolute(), _enter_opts(a)) + cmd)
+    args = slice_wrapped(bwrap_args(Path(a.root).absolute(), _enter_opts(a)) + cmd,
+                         memory_max=a.memory_max)
     os.execvp(args[0], args)
     return 127
 
@@ -1437,8 +1470,8 @@ def cmd_probe(a: argparse.Namespace) -> int:
     opts = _enter_opts(a)
     opts.work, opts.gpu = work, True
     # The probe compiles with hipcc, CMake and makepkg, so like `enter` it runs
-    # only inside the capped build slice; slice_wrapped refuses otherwise.
-    argv = slice_wrapped(bwrap_args(root, opts) + ["bash", "/build/run.sh"])
+    # only under a memory limit in the build slice; slice_wrapped refuses otherwise.
+    argv = slice_wrapped(bwrap_args(root, opts) + ["bash", "/build/run.sh"], memory_max=a.memory_max)
     shutil.copytree(PROBE_DIR, work, dirs_exist_ok=True)
     proc = subprocess.run(argv, check=False, capture_output=True, text=True)
     log = proc.stdout + proc.stderr
@@ -1475,6 +1508,9 @@ def _add_enter_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--makepkg-conf", help=f"makepkg.conf bound at /etc/makepkg.conf (default {DEFAULT_MAKEPKG_CONF.name})")
     p.add_argument("--no-makepkg-conf", action="store_true", help="keep the root's packaged makepkg.conf")
     p.add_argument("--setenv", action="append", default=[], metavar="NAME=VALUE")
+    p.add_argument("--memory-max", type=parse_size, metavar="SIZE",
+                   help=f"memory limit for the command, such as 24G; {BUILD_SLICE}'s MemoryMax still applies "
+                        f"(default: the available memory less {HOST_RESERVE // GIB} GiB, at most that MemoryMax)")
 
 
 def build_parser() -> argparse.ArgumentParser:
