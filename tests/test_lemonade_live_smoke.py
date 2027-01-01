@@ -424,7 +424,7 @@ class FakeLemond:
             "global_timeout": 600,
             "pinned_models": [],
             "max_gpu_memory_occupancy_gb": -1.0,
-            "offline": True,
+            "offline": False,
             "no_fetch_executables": True,
         }
         self.capacity_gb = capacity_gb
@@ -457,8 +457,10 @@ class FakeLemond:
         if name not in self.models:
             return 404, {"error": {"message": f"Model not found: {name}"}}
         fetches = self.auto_pull or self.current_path in self.auto_pull_paths
-        if not self.models[name].get("downloaded") and not fetches:
-            return self._refuse(f"Failed to load model: {name} is not downloaded")
+        if not self.models[name].get("downloaded"):
+            if not fetches:
+                return self._refuse(f"Failed to load model: {name} is not downloaded")
+            self.models[name]["downloaded"] = True
         ctx = int(payload.get("ctx_size", 4096))
         predicted = 1.7 + ctx * 114688 / 2**30
         configured = self.config["max_gpu_memory_occupancy_gb"]
@@ -635,7 +637,7 @@ def test_run_pins_matches_the_bare_listing_to_the_canonical_persisted_pin(capsys
     assert server.config["pinned_models"] == []
 
 
-def test_text_mode_proves_packaged_backend_and_restores_residency(capsys: pytest.CaptureFixture[str]):
+def test_text_mode_proves_packaged_backend_and_unloads_the_model(capsys: pytest.CaptureFixture[str]):
     server = FakeLemond(models=[MODEL])
 
     live.run_text(
@@ -660,11 +662,91 @@ def test_text_mode_proves_packaged_backend_and_restores_residency(capsys: pytest
         "backend_package_ok",
         "completion_ok",
         "backend_libraries_repo_owned_ok",
-        "residency_restored",
+        "model_unloaded_ok",
     ):
         assert marker in out
+    assert "backend_executable llama-server" in out
+    assert "backend_package llama.cpp-vulkan-gfx1151" in out
     assert str(SERVICE_GGUF) not in out
     assert MODEL not in server.loaded
+
+
+def _passing_text_mode(server) -> None:
+    live.run_text(
+        server,
+        model=MODEL,
+        backend="vulkan",
+        ctx_size=4096,
+        expect_checkpoint=None,
+        owner_of=lambda path: "llama.cpp-vulkan-gfx1151",
+        executable_of=lambda pid: "/opt/llama.cpp-vulkan-gfx1151/bin/llama-server",
+        libraries_of=lambda pid: {"/opt/llama.cpp-vulkan-gfx1151/lib/libggml-vulkan.so"},
+        repo_packages_of=lambda repo: {"llama.cpp-vulkan-gfx1151"},
+    )
+
+
+def test_text_mode_selects_the_backend_in_its_own_load_and_saves_no_options():
+    server = FakeLemond(models=[MODEL])
+    original = server._dispatch
+    loads = []
+
+    def dispatch(method, path, payload):
+        if path == "/load":
+            loads.append(payload)
+        assert not path.startswith("/internal/")
+        return original(method, path, payload)
+
+    server._dispatch = dispatch
+    _passing_text_mode(server)
+
+    assert loads == [{"model_name": MODEL, "llamacpp_backend": "vulkan", "ctx_size": 4096}]
+
+
+def test_text_mode_unloads_a_model_that_was_already_resident(capsys: pytest.CaptureFixture[str]):
+    server = FakeLemond(models=[MODEL])
+    server._load({"model_name": MODEL})
+
+    _passing_text_mode(server)
+
+    assert "model_unloaded_ok" in capsys.readouterr().out
+    assert MODEL not in server.loaded
+
+
+def _unload_does_nothing(server) -> None:
+    original = server._dispatch
+
+    def dispatch(method, path, payload):
+        if path == "/unload":
+            return 500, {"error": {"message": "unload refused"}}
+        return original(method, path, payload)
+
+    server._dispatch = dispatch
+
+
+def test_text_mode_fails_when_the_model_stays_resident(capsys: pytest.CaptureFixture[str]):
+    server = FakeLemond(models=[MODEL])
+    _unload_does_nothing(server)
+
+    with pytest.raises(AssertionError, match="could not be unloaded: it is still resident"):
+        _passing_text_mode(server)
+    assert "model_unloaded_ok" not in capsys.readouterr().out
+
+
+def test_text_mode_unload_failure_does_not_mask_the_check_failure(capsys: pytest.CaptureFixture[str]):
+    server = FakeLemond(models=[MODEL])
+    _unload_does_nothing(server)
+
+    with pytest.raises(AssertionError, match="not llama.cpp-hip-gfx1151"):
+        live.run_text(
+            server,
+            model=MODEL,
+            backend="rocm",
+            ctx_size=4096,
+            expect_checkpoint=None,
+            owner_of=lambda path: "lemonade-managed",
+            executable_of=lambda pid: "/var/lib/lemonade/bin/llama-server",
+        )
+    assert f"model_unload_failed: {MODEL} could not be unloaded" in capsys.readouterr().out
 
 
 def test_text_mode_requires_the_pinned_checkpoint_and_digest():
@@ -703,7 +785,7 @@ def test_bound_gguf_digest_is_verified(tmp_path: Path, capsys: pytest.CaptureFix
         verify_sha256(gguf, "0" * 64)
 
 
-def test_text_mode_rejects_bundled_backend_and_still_restores(capsys: pytest.CaptureFixture[str]):
+def test_text_mode_rejects_bundled_backend_and_still_unloads(capsys: pytest.CaptureFixture[str]):
     server = FakeLemond(models=[MODEL])
 
     with pytest.raises(AssertionError, match="not llama.cpp-hip-gfx1151"):
@@ -718,7 +800,7 @@ def test_text_mode_rejects_bundled_backend_and_still_restores(capsys: pytest.Cap
         )
 
     assert MODEL not in server.loaded
-    assert "residency_restored" in capsys.readouterr().out
+    assert "model_unloaded_ok" in capsys.readouterr().out
 
 
 ROCM_LIBS = {
@@ -821,7 +903,7 @@ def test_backend_libraries_require_llamacpp_objects():
         _verify_libs({"/opt/rocm/lib/libamdhip64.so.7": "hip-runtime-amd-gfx1151"})
 
 
-def test_text_mode_rejects_cached_therock_runtime_and_still_restores(capsys: pytest.CaptureFixture[str]):
+def test_text_mode_rejects_cached_therock_runtime_and_still_unloads(capsys: pytest.CaptureFixture[str]):
     server = FakeLemond(models=[MODEL])
     libs = {**ROCM_LIBS, f"{LEMOND_CACHE_BIN}/therock/lib/libamdhip64.so.7": "unowned"}
 
@@ -841,7 +923,7 @@ def test_text_mode_rejects_cached_therock_runtime_and_still_restores(capsys: pyt
 
     out = capsys.readouterr().out
     assert "completion_ok" in out
-    assert "residency_restored" in out
+    assert "model_unloaded_ok" in out
     assert str(LEMOND_CACHE_BIN) not in out
     assert MODEL not in server.loaded
 
@@ -995,11 +1077,21 @@ def test_provenance_accepts_uniform_repo_family(capsys: pytest.CaptureFixture[st
         "no_foreign_package_ok",
         "service_executable_owned_ok",
         "package_files_unaltered_ok",
-        "offline_config_ok",
+        "engine_fetch_disabled_ok",
         "no_bundled_backend_ok",
         "provenance_ok",
     ):
         assert marker in out
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_provenance_leaves_offline_to_the_host(offline: bool, capsys: pytest.CaptureFixture[str]):
+    server = _provenance_server()
+    server.config["offline"] = offline
+
+    _run_provenance(server, _pacman_runner())
+
+    assert "provenance_ok" in capsys.readouterr().out
 
 
 def test_provenance_records_an_unreadable_backup_file_without_counting_it(capsys: pytest.CaptureFixture[str]):
@@ -1044,7 +1136,7 @@ def test_provenance_counts_unverifiable_or_drifted_files_as_altered():
         _run_provenance(_provenance_server(), runner)
 
 
-def test_provenance_rejects_mixed_foreign_altered_or_online_family():
+def test_provenance_rejects_mixed_foreign_altered_or_fetching_family():
     with pytest.raises(AssertionError, match="packager differs"):
         _run_provenance(_provenance_server(), _pacman_runner(packagers={"lemonade-app": "Other"}))
     with pytest.raises(AssertionError, match="foreign"):
@@ -1055,10 +1147,10 @@ def test_provenance_rejects_mixed_foreign_altered_or_online_family():
             _pacman_runner(alterations={"/usr/bin/lemond": ("SHA256 checksum mismatch",)}),
         )
 
-    online = _provenance_server()
-    online.config["offline"] = False
-    with pytest.raises(AssertionError, match="offline"):
-        _run_provenance(online, _pacman_runner())
+    fetching = _provenance_server()
+    fetching.config["no_fetch_executables"] = False
+    with pytest.raises(AssertionError, match="no_fetch_executables is False"):
+        _run_provenance(fetching, _pacman_runner())
 
     bundled = _provenance_server()
     bundled.config["llamacpp"]["rocm_bin"] = "builtin"
@@ -1066,31 +1158,21 @@ def test_provenance_rejects_mixed_foreign_altered_or_online_family():
         _run_provenance(bundled, _pacman_runner())
 
 
-# --- No-fetch evidence and consumer pins -------------------------------------
+# --- No engine fetch and consumer pins ---------------------------------------
 
 LEMOND_PID = 4000
-LLAMA_PID = 4001
-BLACKHOLE_ENV = (
-    "HF_ENDPOINT=http://127.0.0.1:9 MODELSCOPE_ENDPOINT=http://[::1]:9 MODEL_ENDPOINT=http://127.0.0.1:9"
-)
-
-
-def _listen_row(pid: int = LEMOND_PID) -> str:
-    return f'LISTEN 0 512 0.0.0.0:13305 0.0.0.0:* users:(("lemond",pid={pid},fd=7))'
 
 
 class FakeHost(live.ServiceHost):
     """ServiceHost over a fake runner and /proc tree; journal lines are injected."""
 
-    def __init__(self, tmp_path: Path, *, environment: str = BLACKHOLE_ENV) -> None:
+    def __init__(self, tmp_path: Path, *, environment: str = "") -> None:
         self.proc = tmp_path / "proc"
-        (self.proc / str(LEMOND_PID) / "task" / str(LEMOND_PID)).mkdir(parents=True)
-        (self.proc / str(LEMOND_PID) / "task" / str(LEMOND_PID) / "children").write_text(f"{LLAMA_PID}\n")
+        (self.proc / str(LEMOND_PID)).mkdir(parents=True)
         (self.proc / str(LEMOND_PID) / "cmdline").write_bytes(b"/usr/bin/lemond\0")
         self.environment = environment
         self.cache_directory = ""  # 11.7's unit sets no CacheDirectory=.
         self.user_home = tmp_path / "home"
-        self.ss_rows = [_listen_row()]
         self.journal: list[str] = []
         self.commands: list[list[str]] = []
         super().__init__("lemond.service", runner=self._run, proc_root=self.proc)
@@ -1105,8 +1187,6 @@ class FakeHost(live.ServiceHost):
                 "CacheDirectory": self.cache_directory,
             }
             stdout = values[argv[3]] + "\n"
-        elif argv[0] == "ss":
-            stdout = "\n".join(self.ss_rows) + "\n"
         elif argv[0] == "journalctl":
             # Entry i has cursor "c<i>"; this mirrors journalctl -n 1 and --after-cursor.
             entries = list(enumerate(self.journal))
@@ -1135,10 +1215,9 @@ def _nofetch_setup(tmp_path: Path):
     return server, host
 
 
-def _fake_text(host: FakeHost, *, journal=(), ss_rows=(), touch: Path | None = None):
+def _fake_text(host: FakeHost, *, journal=(), touch: Path | None = None):
     def text(client, **kwargs):
         host.journal += [f"Ensuring model loaded: {kwargs['model']}", *journal]
-        host.ss_rows += list(ss_rows)
         if touch is not None:
             touch.write_text("x", encoding="utf-8")
         print("completion_ok")
@@ -1159,13 +1238,14 @@ def _run_nofetch(server, host, **kwargs):
         host=host,
         model=MODEL,
         missing_model=kwargs.pop("missing_model", "Tiny-Test-Model-GGUF"),
-        backend="rocm",
+        backend=kwargs.pop("backend", "rocm"),
         ctx_size=4096,
         expect_checkpoint=None,
         expect_sha256=None,
-        interval=0.01,
         journal_settle=kwargs.pop("journal_settle", 0.0),
         text=kwargs.pop("text", _fake_text(host)),
+        owner_of=kwargs.pop("owner_of", lambda path: "llama.cpp-hip-gfx1151"),
+        executable_of=lambda pid: "/opt/llama.cpp-hip-gfx1151/bin/llama-server",
     )
 
 
@@ -1173,15 +1253,14 @@ AUTO_PULL_ROUTES = {"load": "/load", "inference": "/chat/completions", "ollama":
 PHASES = [f"{kind}_{path}" for kind in ("preplaced", "missing") for path in AUTO_PULL_ROUTES]
 
 
-def _evidence_on(server, host, *, route: str, model: str, journal=(), ss_rows=(), touch: Path | None = None, reply=None):
-    """When `route` names `model`, add fetch evidence or replace the reply."""
+def _evidence_on(server, host, *, route: str, model: str, journal=(), touch: Path | None = None, reply=None):
+    """When `route` names `model`, add journal lines or a file, or replace the reply."""
     original = server._dispatch
 
     def dispatch(method, path, payload):
         named = (payload or {}).get("model_name") or (payload or {}).get("model") or ""
         if method == "POST" and path == route and named.removesuffix(":latest") == model:
             host.journal += list(journal)
-            host.ss_rows += list(ss_rows)
             if touch is not None:
                 touch.write_text("x", encoding="utf-8")
             if reply is not None:
@@ -1191,81 +1270,63 @@ def _evidence_on(server, host, *, route: str, model: str, journal=(), ss_rows=()
     server._dispatch = dispatch
 
 
-def _touch_target(server, host, kind: str | None, name: str) -> Path | None:
-    if kind == "model":
-        return server.model_storage / "models--Qwen--Qwen3-0.6B-GGUF" / "blobs" / name
-    if kind == "backend":
-        return host.cache_dir() / "bin" / "llama-server"
-    return None
-
-
-def test_ss_parsing_and_loopback_detection():
-    rows = live.parse_ss(
-        "\n".join(
-            [
-                _listen_row(),
-                'ESTAB 0 0 127.0.0.1:41000 127.0.0.1:8001 users:(("lemond",pid=4000,fd=9))',
-                'SYN-SENT 0 1 198.51.100.5:50000 [2600:1f18::1]:443 users:(("llama-server",pid=4001,fd=3))',
-                "ESTAB 0 0 [::ffff:127.0.0.1]:13305 [::ffff:127.0.0.1]:5000",
-                "ESTAB 0 0 127.0.0.53%lo:53 127.0.0.53%lo:40000",
-            ]
-        )
-    )
-
-    assert [row["state"] for row in rows] == ["LISTEN", "ESTAB", "SYN-SENT", "ESTAB", "ESTAB"]
-    assert rows[1]["pids"] == {LEMOND_PID}
-    assert (rows[2]["peer_host"], rows[2]["peer_port"], rows[2]["pids"]) == ("2600:1f18::1", "443", {LLAMA_PID})
-    assert rows[3]["pids"] == set()
-    for row, loopback in zip(rows[1:], (True, False, True, True)):
-        assert live.is_loopback_host(row["peer_host"]) is loopback
-    assert live.is_loopback_host("localhost")
-    assert not live.is_loopback_host("huggingface.co")
-
-
-def test_blackhole_ports_require_loopback_endpoints():
-    assert live.blackhole_ports(
-        {
-            "HF_ENDPOINT": "http://127.0.0.1:9",
-            "MODELSCOPE_ENDPOINT": "https://localhost",
-            "MODEL_ENDPOINT": "http://[::1]:9",
-        }
-    ) == {"9", "443"}
-    for env in (
-        {"HF_ENDPOINT": "http://127.0.0.1:9", "MODELSCOPE_ENDPOINT": "http://127.0.0.1:9"},
-        {
-            "HF_ENDPOINT": "https://huggingface.co",
-            "MODELSCOPE_ENDPOINT": "http://127.0.0.1:9",
-            "MODEL_ENDPOINT": "http://127.0.0.1:9",
-        },
-        # llama-server reads MODEL_ENDPOINT ahead of HF_ENDPOINT.
-        {
-            "HF_ENDPOINT": "http://127.0.0.1:9",
-            "MODELSCOPE_ENDPOINT": "http://127.0.0.1:9",
-            "MODEL_ENDPOINT": "https://huggingface.co",
-        },
-    ):
-        with pytest.raises(AssertionError, match="endpoint_blackhole_missing"):
-            live.blackhole_ports(env)
+MISSING = "Tiny-Test-Model-GGUF"
+MODEL_DOWNLOAD_LINES = [
+    "Model not downloaded, downloading...",
+    "Model not cached, downloading...",
+    "Model not cached, downloading from Hugging Face...",
+    "Downloading model: unsloth/gemma-3-270m-it-GGUF",
+    "Downloading component: vae",
+    "Downloading 2 component(s) for collection",
+    "Downloading: gemma-3-270m-it-UD-IQ2_M.gguf...",
+    "Downloaded: model.gguf",
+    "All files downloaded and validated",
+    "Model download complete: Tiny-Test-Model-GGUF",
+    "Fetching repository file list from Hugging Face",
+    "Pulling model: Tiny-Test-Model-GGUF",
+    "Pulling FLM model: x",
+    "Pulling model with FLM: x",
+    "POST /api/pull - Pulling model: x",
+]
+ENGINE_FETCH_LINES = [
+    "Installing llama-server (version: b1234)",
+    "Upgrading llama-server from b1233",
+    "Version file missing; reinstalling",
+    "Installing ROCm runtime",
+    "Installing backend: llamacpp:rocm",
+    "Installing llamacpp:rocm from the release page",
+    "Downloading to: llama-b1234.zip",
+    "Downloading from: the release page",
+    "Downloading TheRock from the release page",
+    "Downloading 3 split parts",
+    "Downloading part 1/3",
+    "Download complete!",
+    "TheRock download complete",
+    "Downloaded archive",
+    "Downloaded tarball",
+    "TheRock installation complete",
+    "Pulling docker.io/example/llama@sha256:abc",
+    "Installed llamacpp:halobox as docker.io/example/llama@sha256:abc",
+]
 
 
 def test_fetch_log_pattern_matches_fetches_but_not_cache_state():
-    fetches = [
-        "Model not downloaded, downloading...",
-        "Model not cached, downloading from Hugging Face...",
-        "Downloading model: unsloth/gemma-3-270m-it-GGUF",
-        "Downloaded: model.gguf",
-        "Fetching repository file list from Hugging Face",
-        "Installing llama-server (version: b1234)",
-        "TheRock installation complete",
-    ]
     quiet = [
         "Added 'x' to cache (downloaded=1)",
         "Model already downloaded and do_not_upgrade=true, using cached version",
         "Uninstalling llamacpp:rocm",
+        "2026-12-24 10:00:00.000 [Debug] (BackendManager) Installing llamacpp:rocm",
+        "model 'x:latest' not found, try pulling it first",
+        "Fetching executable artifacts is disabled; using installed llamacpp:rocm backend at /opt/x",
         "Ensuring model loaded: user.Qwen3-0.6B-Q8_0-GGUF",
     ]
-    assert all(live.FETCH_LOG_RE.search(line) for line in fetches)
+    assert all(live.FETCH_LOG_RE.search(line) for line in MODEL_DOWNLOAD_LINES + ENGINE_FETCH_LINES)
     assert not any(live.FETCH_LOG_RE.search(line) for line in quiet)
+
+
+def test_model_download_pattern_never_matches_an_engine_fetch():
+    assert all(live.MODEL_DOWNLOAD_LOG_RE.search(line) for line in MODEL_DOWNLOAD_LINES)
+    assert not any(live.MODEL_DOWNLOAD_LOG_RE.search(line) for line in ENGINE_FETCH_LINES)
 
 
 def test_snapshot_tree_detects_new_resized_and_relinked_entries(tmp_path: Path):
@@ -1283,22 +1344,21 @@ def test_snapshot_tree_detects_new_resized_and_relinked_entries(tmp_path: Path):
     assert live.snapshot_tree(tmp_path / "absent") == {}
 
 
-def test_service_host_reads_only_blackhole_env_and_filters_journal(tmp_path: Path):
-    host = FakeHost(tmp_path, environment="LEMONADE_API_KEY=secret")
+def test_service_host_reads_only_the_named_env_keys(tmp_path: Path):
+    keys = ("LEMONADE_CACHE_DIR",)
+    host = FakeHost(tmp_path, environment="LEMONADE_API_KEY=secret LEMONADE_CACHE_DIR=/srv/unit")
+    # The running process's environ is unreadable here, so the unit's value applies.
+    assert host.service_env(keys) == {"LEMONADE_CACHE_DIR": "/srv/unit"}
+    # An owner env file overrides the unit's Environment=, so the running
+    # lemond's environ wins once it is readable.
     (host.proc / str(LEMOND_PID) / "environ").write_bytes(
-        b"LEMONADE_API_KEY=secret\0HF_ENDPOINT=http://127.0.0.1:9\0"
-        b"MODELSCOPE_ENDPOINT=http://127.0.0.1:9\0MODEL_ENDPOINT=http://127.0.0.1:9\0"
+        b"LEMONADE_API_KEY=secret\0LEMONADE_CACHE_DIR=/srv/owner\0"
     )
+    assert host.service_env(keys) == {"LEMONADE_CACHE_DIR": "/srv/owner"}
 
-    assert host.endpoint_env() == (
-        {
-            "HF_ENDPOINT": "http://127.0.0.1:9",
-            "MODELSCOPE_ENDPOINT": "http://127.0.0.1:9",
-            "MODEL_ENDPOINT": "http://127.0.0.1:9",
-        },
-        "effective",
-    )
-    assert host.process_tree(LEMOND_PID) == {LEMOND_PID, LLAMA_PID}
+
+def test_service_host_reads_the_journal_by_cursor(tmp_path: Path):
+    host = FakeHost(tmp_path)
     assert host.journal_cursor() is None
     assert host.journal_after(None) == ([], None)
     host.journal = ["Ensuring model loaded: m", "second"]
@@ -1309,33 +1369,6 @@ def test_service_host_reads_only_blackhole_env_and_filters_journal(tmp_path: Pat
     journal_argv = next(argv for argv in host.commands if argv[0] == "journalctl")
     assert journal_argv[:3] == ["journalctl", "-u", "lemond.service"]
     assert ["-o", "json"] == journal_argv[journal_argv.index("-o"):journal_argv.index("-o") + 2]
-
-
-def test_service_host_endpoint_env_prefers_the_running_process(tmp_path: Path):
-    # An owner env file overrides the unit's Environment=, so the running
-    # lemond's environ is the effective value.
-    host = FakeHost(tmp_path)
-    (host.proc / str(LEMOND_PID) / "environ").write_bytes(
-        b"HF_ENDPOINT=http://127.0.0.1:19\0MODELSCOPE_ENDPOINT=http://127.0.0.1:19\0"
-    )
-
-    assert host.endpoint_env() == (
-        {"HF_ENDPOINT": "http://127.0.0.1:19", "MODELSCOPE_ENDPOINT": "http://127.0.0.1:19"},
-        "effective",
-    )
-
-
-def test_service_host_endpoint_env_falls_back_to_the_unit_config(tmp_path: Path):
-    host = FakeHost(tmp_path, environment=BLACKHOLE_ENV + " LEMONADE_API_KEY=secret")
-
-    assert host.endpoint_env() == (
-        {
-            "HF_ENDPOINT": "http://127.0.0.1:9",
-            "MODELSCOPE_ENDPOINT": "http://[::1]:9",
-            "MODEL_ENDPOINT": "http://127.0.0.1:9",
-        },
-        "unit_config",
-    )
 
 
 def test_service_host_cache_dir_prefers_argv_then_env(tmp_path: Path):
@@ -1371,90 +1404,151 @@ def test_service_host_cache_dir_falls_back_to_the_service_user_home(
     assert live.ServiceHost.cache_dir(host) == tmp_path / "lemonade-home" / ".cache" / "lemonade"
 
 
-def test_nofetch_proves_no_download_log_cache_change_or_remote_connection(
+def test_nofetch_proves_no_engine_fetch_when_the_missing_model_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
     server, host = _nofetch_setup(tmp_path)
-    host.ss_rows.append('ESTAB 0 0 127.0.0.1:41000 127.0.0.1:8001 users:(("lemond",pid=4000,fd=9))')
 
     _run_nofetch(server, host)
 
     out = capsys.readouterr().out
     markers = [
-        "offline_config_ok",
-        "endpoint_blackhole_source unit_config",
-        "endpoint_blackhole_ok",
-        "network_attribution_ok",
+        "engine_fetch_disabled_ok",
         "missing_model_registered_ok",
         "missing_model_absent_ok",
         "completion_ok",
-        "preplaced_inference_autoload_ok",
-        "preplaced_ollama_autoload_ok",
-        "missing_load_refused_ok",
-        "missing_inference_refused_ok",
-        "missing_ollama_refused_ok",
-        "no_fetch_ok",
+        "no_engine_fetch_ok",
     ]
-    for phase in PHASES:
+    for path in AUTO_PULL_ROUTES:
+        markers.append(f"missing_{path}_refusal ")
+    for path in ("inference", "ollama"):
         markers += [
-            f"{phase}_no_fetch_log_ok",
-            f"{phase}_model_cache_unchanged_ok",
-            f"{phase}_backend_cache_unchanged_ok",
-            f"{phase}_no_remote_connection_ok",
+            f"preplaced_{path}_model_provisioned_ok",
+            f"preplaced_{path}_backend_package_ok",
+            f"preplaced_{path}_model_unloaded_ok",
+            f"preplaced_{path}_autoload_ok",
         ]
+    for phase in PHASES:
+        markers += [f"{phase}_no_engine_fetch_log_ok", f"{phase}_backend_cache_unchanged_ok"]
     for marker in markers:
         assert marker in out
-    assert "blackholed_fetch_attempt_recorded" not in out
+    assert "_served" not in out
+    assert "missing_model_left_downloaded" not in out
     assert str(tmp_path) not in out
     for route in AUTO_PULL_ROUTES.values():
         assert ("POST", route) in server.calls
-    assert "Tiny-Test-Model-GGUF" not in server.loaded
+    assert MISSING not in server.loaded
     assert MODEL not in server.loaded
 
 
-@pytest.mark.parametrize(
-    ("change", "message"),
-    [
-        ({"journal": ["Model not downloaded, downloading..."]}, "download or install lines"),
-        ({"ss_rows": ['SYN-SENT 0 1 198.51.100.2:5000 203.0.113.9:443 users:(("lemond",pid=4000,fd=12))']}, "non-loopback"),
-        ({"ss_rows": ['SYN-SENT 0 1 127.0.0.1:5000 127.0.0.1:9 users:(("lemond",pid=4001,fd=12))']}, "blackhole"),
-        ({"touch": "model"}, "model_cache changed"),
-        ({"touch": "backend"}, "backend_cache changed"),
-    ],
-)
-def test_nofetch_fails_on_each_kind_of_fetch_evidence(tmp_path: Path, change: dict, message: str):
+@pytest.mark.parametrize("first", list(AUTO_PULL_ROUTES))
+def test_nofetch_allows_a_model_download_and_checks_the_engine_that_serves_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], first: str
+):
+    # The first path that downloads the model leaves it for the later paths.
     server, host = _nofetch_setup(tmp_path)
-    change = dict(change)
-    touch = _touch_target(server, host, change.pop("touch", None), "new.incomplete")
-    if touch is not None:
-        change["touch"] = touch
+    server.config["offline"] = True
+    server.auto_pull_paths = {AUTO_PULL_ROUTES[first]}
+    _evidence_on(server, host, route=AUTO_PULL_ROUTES[first], model=MISSING, journal=MODEL_DOWNLOAD_LINES)
 
-    with pytest.raises(AssertionError, match=f"preplaced_load: .*{message}"):
-        _run_nofetch(server, host, text=_fake_text(host, **change))
+    _run_nofetch(server, host)
+
+    out = capsys.readouterr().out
+    paths = list(AUTO_PULL_ROUTES)
+    for index, path in enumerate(paths):
+        served = index >= paths.index(first)
+        downloaded_before = str(index > paths.index(first)).lower()
+        assert f"missing_{path}_model_downloaded_before {downloaded_before}" in out
+        assert (f"missing_{path}_served" in out) is served
+        assert (f"missing_{path}_backend_package_ok" in out) is served
+        assert (f"missing_{path}_refusal " in out) is not served
+        assert f"missing_{path}_no_engine_fetch_log_ok" in out
+    assert f"missing_{first}_model_download_log_lines {len(MODEL_DOWNLOAD_LINES)}" in out
+    assert f"missing_model_left_downloaded {MISSING}" in out
+    assert "no_engine_fetch_ok" in out
+    # The tool never deletes a model.
+    assert ("POST", "/delete") not in server.calls
+    assert MISSING not in server.loaded
+
+
+@pytest.mark.parametrize("path", list(AUTO_PULL_ROUTES))
+def test_nofetch_fails_when_a_served_missing_model_runs_on_another_engine(tmp_path: Path, path: str):
+    server, host = _nofetch_setup(tmp_path)
+    server.auto_pull_paths = {AUTO_PULL_ROUTES[path]}
+
+    with pytest.raises(AssertionError, match=f"missing_{path}: the backend process is owned by other-llama"):
+        _run_nofetch(server, host, owner_of=lambda executable: "other-llama")
+    assert MISSING not in server.loaded
+
+
+ENGINE_EVIDENCE = [
+    ("journal", "the service logged 1 engine download or install lines"),
+    ("backend_cache", "backend_cache changed in 1 entries"),
+]
+
+
+def _engine_evidence(host: FakeHost, kind: str) -> dict[str, Any]:
+    if kind == "journal":
+        return {"journal": ["Installing llama-server (version: b1234)"]}
+    return {"touch": host.cache_dir() / "bin" / "llama-server"}
+
+
+@pytest.mark.parametrize(("kind", "message"), ENGINE_EVIDENCE)
+def test_nofetch_fails_on_engine_evidence_in_the_preplaced_load(tmp_path: Path, kind: str, message: str):
+    server, host = _nofetch_setup(tmp_path)
+
+    with pytest.raises(AssertionError, match=f"preplaced_load: {message}"):
+        _run_nofetch(server, host, text=_fake_text(host, **_engine_evidence(host, kind)))
 
 
 @pytest.mark.parametrize("path", ["inference", "ollama"])
-@pytest.mark.parametrize(
-    ("change", "message"),
-    [
-        ({"journal": ["Model not cached, downloading from Hugging Face..."]}, "download or install lines"),
-        ({"ss_rows": ['SYN-SENT 0 1 198.51.100.2:5000 203.0.113.9:443 users:(("lemond",pid=4000,fd=12))']}, "non-loopback"),
-        ({"ss_rows": ['SYN-SENT 0 1 127.0.0.1:5000 127.0.0.1:9 users:(("lemond",pid=4000,fd=12))']}, "blackhole"),
-        ({"touch": "model"}, "model_cache changed"),
-        ({"touch": "backend"}, "backend_cache changed"),
-    ],
-)
-def test_nofetch_preplaced_auto_load_paths_keep_the_strict_check(
-    tmp_path: Path, path: str, change: dict, message: str
+@pytest.mark.parametrize(("kind", "message"), ENGINE_EVIDENCE)
+def test_nofetch_fails_on_engine_evidence_in_a_preplaced_auto_load(
+    tmp_path: Path, path: str, kind: str, message: str
 ):
     server, host = _nofetch_setup(tmp_path)
-    change = dict(change)
-    touch = _touch_target(server, host, change.pop("touch", None), "auto.incomplete")
-    _evidence_on(server, host, route=AUTO_PULL_ROUTES[path], model=MODEL, touch=touch, **change)
+    _evidence_on(server, host, route=AUTO_PULL_ROUTES[path], model=MODEL, **_engine_evidence(host, kind))
 
-    with pytest.raises(AssertionError, match=f"preplaced_{path}: .*{message}"):
+    with pytest.raises(AssertionError, match=f"preplaced_{path}: {message}"):
         _run_nofetch(server, host)
     assert MODEL not in server.loaded
+
+
+@pytest.mark.parametrize("path", list(AUTO_PULL_ROUTES))
+@pytest.mark.parametrize(("kind", "message"), ENGINE_EVIDENCE)
+def test_nofetch_fails_on_engine_evidence_in_a_missing_phase(
+    tmp_path: Path, path: str, kind: str, message: str
+):
+    server, host = _nofetch_setup(tmp_path)
+    _evidence_on(server, host, route=AUTO_PULL_ROUTES[path], model=MISSING, **_engine_evidence(host, kind))
+
+    with pytest.raises(AssertionError, match=f"missing_{path}: {message}"):
+        _run_nofetch(server, host)
+
+
+def test_nofetch_preplaced_auto_load_must_start_from_the_provisioned_model(tmp_path: Path):
+    server, host = _nofetch_setup(tmp_path)
+    fake_text = _fake_text(host)
+
+    def text(client, **kwargs):
+        fake_text(client, **kwargs)
+        server.models[MODEL]["downloaded"] = False
+
+    with pytest.raises(AssertionError, match=f"preplaced_inference: {MODEL} is no longer downloaded"):
+        _run_nofetch(server, host, text=text)
+
+
+def test_nofetch_restores_a_preplaced_model_that_a_served_missing_model_displaced(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    server, host = _nofetch_setup(tmp_path)
+    server.auto_pull = True
+    server._load({"model_name": MODEL, "llamacpp_backend": "vulkan"})
+
+    _run_nofetch(server, host)
+
+    assert "preplaced_residency_restored" in capsys.readouterr().out
+    assert server.loaded[MODEL]["recipe_options"]["llamacpp_backend"] == "vulkan"
 
 
 @pytest.mark.parametrize("path", ["inference", "ollama"])
@@ -1468,7 +1562,7 @@ def test_nofetch_preplaced_auto_load_must_load_the_model(tmp_path: Path, path: s
     with pytest.raises(AssertionError, match=f"preplaced_{path}: auto-load of .* failed") as excinfo:
         _run_nofetch(server, host)
     assert str(tmp_path) not in str(excinfo.value)
-    assert "<model_cache>" in str(excinfo.value)
+    assert "cannot open <path>" in str(excinfo.value)
 
 
 def test_nofetch_unloads_a_resident_preplaced_model_and_restores_it(
@@ -1516,9 +1610,9 @@ def test_nofetch_restore_failure_does_not_mask_a_phase_failure(
 ):
     server, host = _nofetch_setup(tmp_path)
     _resident_model_that_cannot_be_restored(server)
-    _evidence_on(server, host, route="/chat/completions", model=MODEL, journal=["Downloading model: x"])
+    _evidence_on(server, host, route="/chat/completions", model=MODEL, journal=["Installing llama-server (version: b1234)"])
 
-    with pytest.raises(AssertionError, match="preplaced_inference: the service logged 1 download"):
+    with pytest.raises(AssertionError, match="preplaced_inference: the service logged 1 engine"):
         _run_nofetch(server, host)
     out = capsys.readouterr().out
     assert f"preplaced_residency_restore_failed: {MODEL} was resident" in out
@@ -1533,7 +1627,7 @@ def test_nofetch_restore_failure_fails_when_the_phases_passed(
 
     with pytest.raises(AssertionError, match=f"{MODEL} was resident before the scenario and could not be restored"):
         _run_nofetch(server, host)
-    assert "preplaced_ollama_no_remote_connection_ok" in capsys.readouterr().out
+    assert "preplaced_ollama_no_engine_fetch_log_ok" in capsys.readouterr().out
 
 
 def _restore_request_raises(server, exc: BaseException, *, on: tuple[str, str]) -> None:
@@ -1569,9 +1663,9 @@ def test_nofetch_restore_errors_do_not_mask_a_phase_failure(
         "recipe_options": {"llamacpp_backend": "vulkan", "ctx_size": 8192},
     }
     _restore_request_raises(server, exc, on=on)
-    _evidence_on(server, host, route="/chat/completions", model=MODEL, journal=["Downloading model: x"])
+    _evidence_on(server, host, route="/chat/completions", model=MODEL, journal=["Installing llama-server (version: b1234)"])
 
-    with pytest.raises(AssertionError, match="preplaced_inference: the service logged 1 download"):
+    with pytest.raises(AssertionError, match="preplaced_inference: the service logged 1 engine"):
         _run_nofetch(server, host)
     assert f"preplaced_residency_restore_failed: {MODEL} was resident" in capsys.readouterr().out
 
@@ -1590,8 +1684,7 @@ def test_nofetch_restore_errors_fail_when_the_phases_passed(tmp_path: Path):
 
 def _watch(host: FakeHost, tmp_path: Path, **kwargs) -> live.FetchWatch:
     return live.FetchWatch(
-        host, caches={"model_cache": tmp_path / "cache"}, blackhole={"9"},
-        interval=0.01, journal_timeout=1.0, settle=0.0, **kwargs,
+        host, backend_cache=tmp_path / "cache", baseline={}, journal_timeout=1.0, settle=0.0, **kwargs,
     )
 
 
@@ -1608,32 +1701,36 @@ def test_fetch_watch_windows_are_contiguous(tmp_path: Path, capsys: pytest.Captu
     host = FakeHost(tmp_path)
     with _watch(host, tmp_path, expect_log="m") as first:
         host.journal.append("Ensuring model loaded: m")
-    first.verify("missing_ollama", record_blackholed_attempt=True)
-    # A download line that lands after the first window closed belongs to the
+    first.verify("missing_ollama")
+    # An install line that lands after the first window closed belongs to the
     # next window, which starts at the first one's end cursor.
-    host.journal.append("Model not cached, downloading from Hugging Face...")
+    host.journal.append("Installing llama-server (version: b1234)")
     with _watch(host, tmp_path, expect_log="p", start_cursor=first.end_cursor) as second:
         host.journal.append("Ensuring model loaded: p")
     assert second.start_cursor == first.end_cursor == "c0"
-    assert second.journal == ["Model not cached, downloading from Hugging Face...", "Ensuring model loaded: p"]
-    with pytest.raises(AssertionError, match="preplaced_load: the service logged 1 download"):
+    assert second.journal == ["Installing llama-server (version: b1234)", "Ensuring model loaded: p"]
+    with pytest.raises(AssertionError, match="preplaced_load: the service logged 1 engine"):
         second.verify("preplaced_load")
     out = capsys.readouterr().out
-    assert "missing_ollama_no_fetch_log_ok" in out
-    assert "missing_ollama_blackholed_fetch_attempt_recorded" not in out
+    assert "missing_ollama_no_engine_fetch_log_ok" in out
+    assert "preplaced_load_no_engine_fetch_log_ok" not in out
 
 
-def test_fetch_watch_prints_either_the_clean_or_the_recorded_marker(
+def test_fetch_watch_counts_model_downloads_and_fails_on_unknown_fetch_lines(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
     host = FakeHost(tmp_path)
     with _watch(host, tmp_path, expect_log="m") as phase:
-        host.journal.append("Ensuring model loaded: m")
-        host.ss_rows.append(BLACKHOLE_CONNECT)
-    phase.verify("missing_load", record_blackholed_attempt=True)
+        host.journal += ["Ensuring model loaded: m", "Downloading model: m"]
+    phase.verify("missing_load")
     out = capsys.readouterr().out
-    assert "missing_load_blackholed_fetch_attempt_recorded log_lines=0 blackhole_connects=" in out
-    assert "missing_load_no_fetch_log_ok" not in out
+    assert "missing_load_model_download_log_lines 1" in out
+    assert "missing_load_engine_fetch_log_lines 0" in out
+
+    # Wording that is not a known model download counts as an engine fetch.
+    phase.journal.append("Downloading something else")
+    with pytest.raises(AssertionError, match="missing_load: the service logged 1 engine"):
+        phase.verify("missing_load")
 
 
 @pytest.mark.parametrize(("settle", "collected"), [(0.3, True), (0.0, False)])
@@ -1670,30 +1767,30 @@ def test_nofetch_phase_windows_are_contiguous_and_charge_each_line_once(
 
     monkeypatch.setattr(live.FetchWatch, "__enter__", record_enter)
     _run_nofetch(server, host, journal_settle=0.01)
-    # The missing phases run first; only the last missing and the last pre-placed window settle.
+    # The missing phases run first; only the last window settles.
     assert [w.expect_log for w in watches] == ["Tiny-Test-Model-GGUF"] * 3 + [MODEL] * 3
-    assert [w.settle > 0 for w in watches] == [False, False, True, False, False, True]
+    assert [w.settle > 0 for w in watches] == [False] * 5 + [True]
     for previous, current in zip(watches, watches[1:]):
         assert current.start_cursor == previous.end_cursor
     assert [line for w in watches for line in w.journal] == host.journal
 
 
-def test_nofetch_late_missing_attempt_fails_in_the_strict_window(tmp_path: Path):
+def test_nofetch_checks_an_engine_line_that_lands_after_its_window(tmp_path: Path):
     server, host = _nofetch_setup(tmp_path)
     original = server._dispatch
     state = {"ollama": False, "late": False}
 
     def dispatch(method, path, payload):
-        if (method, path) == ("POST", "/api/chat") and "Tiny" in (payload or {}).get("model", ""):
+        if (method, path) == ("POST", "/api/chat") and MISSING in (payload or {}).get("model", ""):
             state["ollama"] = True
-        elif (method, path) == ("GET", "/health") and state["ollama"] and not state["late"]:
-            # The last missing attempt is logged only after its window closed.
+        elif (method, path) == ("GET", f"/models/{MISSING}") and state["ollama"] and not state["late"]:
+            # Read only after the last missing window closed.
             state["late"] = True
-            host.journal.append("Model not cached, downloading from Hugging Face...")
+            host.journal.append("Installing llama-server (version: b1234)")
         return original(method, path, payload)
 
     server._dispatch = dispatch
-    with pytest.raises(AssertionError, match="preplaced_load: the service logged 1 download"):
+    with pytest.raises(AssertionError, match="preplaced_load: the service logged 1 engine"):
         _run_nofetch(server, host)
 
 
@@ -1705,14 +1802,6 @@ def test_missing_model_defaults_to_the_env_override(monkeypatch: pytest.MonkeyPa
     assert live.parse_args(["nofetch", "--missing-model", "Cli-GGUF"]).missing_model == "Cli-GGUF"
 
 
-def test_nofetch_ignores_other_processes_and_inbound_lan_clients(tmp_path: Path):
-    server, host = _nofetch_setup(tmp_path)
-    other = 'ESTAB 0 0 198.51.100.2:5000 203.0.113.9:443 users:(("firefox",pid=77,fd=12))'
-    inbound = 'ESTAB 0 0 198.51.100.2:13305 198.51.100.7:52000 users:(("lemond",pid=4000,fd=14))'
-
-    _run_nofetch(server, host, text=_fake_text(host, ss_rows=[other, inbound]))
-
-
 def test_nofetch_missing_model_must_be_registered_and_absent(tmp_path: Path):
     server, host = _nofetch_setup(tmp_path)
     with pytest.raises(AssertionError, match="missing_model_unregistered"):
@@ -1720,7 +1809,7 @@ def test_nofetch_missing_model_must_be_registered_and_absent(tmp_path: Path):
     assert ("POST", "/load") not in server.calls
 
     server, host = _nofetch_setup(tmp_path / "second")
-    server.models["Tiny-Test-Model-GGUF"]["downloaded"] = True
+    server.models[MISSING]["downloaded"] = True
     with pytest.raises(AssertionError, match=f"missing_model_present: .*{live.MISSING_MODEL_ENV}"):
         _run_nofetch(server, host)
     assert ("POST", "/load") not in server.calls
@@ -1729,57 +1818,6 @@ def test_nofetch_missing_model_must_be_registered_and_absent(tmp_path: Path):
     del server.models["Tiny-Test-Model-GGUF"]["downloaded"]
     with pytest.raises(AssertionError, match="missing_model_present: .*downloaded=None"):
         _run_nofetch(server, host)
-
-
-@pytest.mark.parametrize("path", list(AUTO_PULL_ROUTES))
-def test_nofetch_missing_model_must_fail_loudly_on_each_path(tmp_path: Path, path: str):
-    server, host = _nofetch_setup(tmp_path)
-    server.auto_pull_paths = {AUTO_PULL_ROUTES[path]}
-
-    with pytest.raises(AssertionError, match=f"missing_{path}: Tiny-Test-Model-GGUF was admitted; it was fetched"):
-        _run_nofetch(server, host)
-    assert "Tiny-Test-Model-GGUF" not in server.loaded
-
-
-BLACKHOLE_CONNECT = 'SYN-SENT 0 1 127.0.0.1:5000 127.0.0.1:9 users:(("lemond",pid=4000,fd=12))'
-
-
-def _attempt_on_missing(server, host, *, paths=tuple(AUTO_PULL_ROUTES), **evidence):
-    """Make the refused missing-model requests log and blackhole a download attempt."""
-    for path in paths:
-        _evidence_on(
-            server, host, route=AUTO_PULL_ROUTES[path], model="Tiny-Test-Model-GGUF",
-            journal=["Model not cached, downloading from Hugging Face..."], **evidence,
-        )
-
-
-def test_nofetch_records_a_blackholed_attempt_on_each_missing_path(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-):
-    server, host = _nofetch_setup(tmp_path)
-    _attempt_on_missing(server, host, ss_rows=[BLACKHOLE_CONNECT])
-    original = server._dispatch
-
-    def dispatch(method, path, payload):
-        if (method, path) == ("GET", "/health"):
-            # A refused connect to the blackhole is gone once its phase's window has closed.
-            host.ss_rows = [row for row in host.ss_rows if row != BLACKHOLE_CONNECT]
-        return original(method, path, payload)
-
-    server._dispatch = dispatch
-    _run_nofetch(server, host)
-
-    out = capsys.readouterr().out
-    assert "preplaced_load_no_fetch_log_ok" in out
-    for path in AUTO_PULL_ROUTES:
-        phase = f"missing_{path}"
-        assert f"{phase}_refused_ok" in out
-        assert f"{phase}_fetch_log_lines 1" in out
-        assert f"{phase}_no_fetch_log_ok" not in out
-        assert f"{phase}_blackholed_fetch_attempt_recorded log_lines=1 blackhole_connects=" in out
-        assert f"{phase}_model_cache_unchanged_ok" in out
-        assert f"{phase}_no_remote_connection_ok" in out
-    assert "no_fetch_ok" in out
 
 
 def test_nofetch_missing_refusals_are_printed_without_host_paths(
@@ -1796,64 +1834,16 @@ def test_nofetch_missing_refusals_are_printed_without_host_paths(
 
     out = capsys.readouterr().out
     assert "missing_load_refusal" in out
-    assert "<backend_cache>" in out and "<model_cache>" in out
+    assert "<backend_cache>/bin" not in out and "<backend_cache> and <path>" in out
     assert str(tmp_path) not in out
 
 
-@pytest.mark.parametrize("path", list(AUTO_PULL_ROUTES))
-@pytest.mark.parametrize(
-    ("change", "message"),
-    [
-        ({"ss_rows": ['SYN-SENT 0 1 198.51.100.2:5000 203.0.113.9:443 users:(("lemond",pid=4000,fd=12))']}, "lemond connected to 1 non-loopback"),
-        ({"touch": "model"}, "model_cache changed"),
-        ({"touch": "backend"}, "backend_cache changed"),
-    ],
-)
-def test_nofetch_missing_model_attempt_fails_on_remote_or_cache_evidence(
-    tmp_path: Path, path: str, change: dict, message: str
-):
+@pytest.mark.parametrize("value", [False, "true"])
+def test_nofetch_requires_engine_fetches_to_be_disabled(tmp_path: Path, value: Any):
     server, host = _nofetch_setup(tmp_path)
-    change = dict(change)
-    touch = _touch_target(server, host, change.pop("touch", None), "tiny.incomplete")
-    _attempt_on_missing(server, host, paths=(path,), touch=touch, **change)
+    server.config["no_fetch_executables"] = value
 
-    with pytest.raises(AssertionError, match=f"missing_{path}: {message}"):
-        _run_nofetch(server, host)
-
-
-def test_nofetch_fails_when_an_owner_override_removes_the_effective_blackhole(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-):
-    # The unit still lists the blackholes, but an owner env file replaced one.
-    server, host = _nofetch_setup(tmp_path)
-    (host.proc / str(LEMOND_PID) / "environ").write_bytes(
-        b"HF_ENDPOINT=https://huggingface.co\0MODELSCOPE_ENDPOINT=http://127.0.0.1:9\0"
-        b"MODEL_ENDPOINT=http://127.0.0.1:9\0"
-    )
-
-    with pytest.raises(AssertionError, match="endpoint_blackhole_missing: the service's HF_ENDPOINT"):
-        _run_nofetch(server, host)
-
-    out = capsys.readouterr().out
-    assert "endpoint_blackhole_source effective" in out
-    assert "endpoint_blackhole_ok" not in out
-    assert ("POST", "/load") not in server.calls
-
-
-def test_nofetch_preconditions_block_before_any_load(tmp_path: Path):
-    server, host = _nofetch_setup(tmp_path)
-    host.environment = ""
-    with pytest.raises(AssertionError, match="endpoint_blackhole_missing"):
-        _run_nofetch(server, host)
-
-    server, host = _nofetch_setup(tmp_path / "second")
-    host.ss_rows = ['LISTEN 0 512 0.0.0.0:13305 0.0.0.0:*']
-    with pytest.raises(AssertionError, match="network_attribution_unavailable"):
-        _run_nofetch(server, host)
-
-    server, host = _nofetch_setup(tmp_path / "third")
-    server.config["offline"] = False
-    with pytest.raises(AssertionError, match="offline"):
+    with pytest.raises(AssertionError, match=f"no_fetch_executables is {value!r}"):
         _run_nofetch(server, host)
     assert ("POST", "/load") not in server.calls
 
@@ -2220,7 +2210,255 @@ def test_nofetch_requires_journal_evidence_for_each_phase(tmp_path: Path):
             ctx_size=4096,
             expect_checkpoint=None,
             expect_sha256=None,
-            interval=0.01,
             journal_timeout=0.0,
             text=lambda client, **kwargs: None,
         )
+
+
+DEBUG = "2026-12-24 10:00:00.000 [Debug] "
+
+
+def _log_like_lemond(server, host, *, level="debug", unload_works_for=lambda model: True):
+    """Give every request the lines lemond logs at `level`."""
+    original = server._dispatch
+
+    def dispatch(method, path, payload):
+        named = (payload or {}).get("model_name") or (payload or {}).get("model") or ""
+        model = named.removesuffix(":latest")
+        if method == "POST" and path == "/unload":
+            host.journal.append(f"2026-12-24 10:00:00.000 [Info] (Router) Unload model called: {model}")
+            if not unload_works_for(model):
+                return 500, {"error": {"message": "unload failed"}}
+        elif level == "debug" and method == "POST" and path in AUTO_PULL_ROUTES.values():
+            if model in server.loaded:
+                host.journal.append(f"{DEBUG}(Server) Model already loaded: {model} (residency=standard)")
+            else:
+                host.journal.append(f"{DEBUG}(BackendManager) Installing llamacpp:rocm")
+        return original(method, path, payload)
+
+    server._dispatch = dispatch
+
+
+@pytest.mark.parametrize("auto_pull", [True, False])
+def test_nofetch_passes_when_lemond_logs_at_debug_level(tmp_path, capsys, auto_pull):
+    server, host = _nofetch_setup(tmp_path)
+    server.auto_pull = auto_pull
+    _log_like_lemond(server, host)
+    _run_nofetch(server, host)
+    assert "no_engine_fetch_ok" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("level", ["debug", "info"])
+@pytest.mark.parametrize(("model", "phase"), [(MISSING, "missing_load"), (MODEL, "preplaced_inference")])
+def test_nofetch_fails_when_a_phase_leaves_its_model_resident(tmp_path, model, phase, level):
+    server, host = _nofetch_setup(tmp_path)
+    server.auto_pull = True
+    _log_like_lemond(server, host, level=level, unload_works_for=lambda name: name != model)
+    with pytest.raises(AssertionError, match=f"{phase}: {model} could not be unloaded"):
+        _run_nofetch(server, host)
+
+
+def test_nofetch_reports_the_engine_failure_when_the_unload_fails_too(tmp_path, capsys):
+    server, host = _nofetch_setup(tmp_path)
+    server.auto_pull = True
+    _log_like_lemond(server, host, unload_works_for=lambda name: False)
+    with pytest.raises(AssertionError, match="missing_load: the backend process is owned by other-llama"):
+        _run_nofetch(server, host, owner_of=lambda executable: "other-llama")
+    assert "model_unload_failed" in capsys.readouterr().out
+
+
+def test_nofetch_fails_on_a_refused_container_pull(tmp_path):
+    server, host = _nofetch_setup(tmp_path)
+    _evidence_on(server, host, route="/load", model=MISSING,
+                 journal=[f"Ensuring model loaded: {MISSING}", "Pulling docker.io/example/llama@sha256:abc"],
+                 reply=(500, {"error": {"message": "pull failed"}}))
+    with pytest.raises(AssertionError, match="missing_load: the service logged 1 engine"):
+        _run_nofetch(server, host)
+
+
+@pytest.mark.parametrize(("model", "phase"), [(MISSING, "preplaced_load"), (MODEL, "preplaced_inference")])
+def test_nofetch_fails_on_a_backend_file_that_appears_between_phases(tmp_path, model, phase):
+    server, host = _nofetch_setup(tmp_path)
+    original = server._dispatch
+    state = {"ollama": False}
+
+    def dispatch(method, path, payload):
+        if (method, path) == ("POST", "/api/chat"):
+            state["ollama"] = True
+        elif (method, path) == ("GET", f"/models/{model}") and state["ollama"]:
+            # The tool reads this model between the previous phase and `phase`.
+            (host.cache_dir() / "bin" / "late-engine").write_text("x")
+        return original(method, path, payload)
+
+    server._dispatch = dispatch
+    with pytest.raises(AssertionError, match=f"{phase}: backend_cache changed in 1 entries"):
+        _run_nofetch(server, host)
+
+
+def test_nofetch_checks_and_unloads_a_model_whose_request_failed_after_the_load(tmp_path, capsys):
+    server, host = _nofetch_setup(tmp_path)
+    server.auto_pull = True
+    original = server._dispatch
+
+    def dispatch(method, path, payload):
+        reply = original(method, path, payload)
+        if (method, path) == ("POST", "/chat/completions") and (payload or {}).get("model") == MISSING:
+            return 500, {"error": {"message": "completion failed"}}
+        return reply
+
+    server._dispatch = dispatch
+    _run_nofetch(server, host)
+    out = capsys.readouterr().out
+    assert "missing_inference_refusal" in out
+    assert "missing_inference_backend_package_ok" in out
+    assert "missing_inference_model_unloaded_ok" in out
+    assert MISSING not in server.loaded
+
+
+def _make_resident(server, model: str) -> None:
+    server.loaded[model] = {
+        "model_name": model, "pid": 50, "pinned": False, "is_busy": False,
+        "recipe_options": {"llamacpp_backend": "rocm"},
+    }
+
+
+def test_nofetch_fails_when_the_resident_model_cannot_be_unloaded_first(tmp_path):
+    server, host = _nofetch_setup(tmp_path)
+    _make_resident(server, MODEL)
+    _unload_does_nothing(server)
+
+    def text(client, **kwargs):
+        raise AssertionError("preplaced_load started on a loaded model")
+
+    with pytest.raises(AssertionError, match=f"preplaced_initial: {MODEL} could not be unloaded: it is still resident"):
+        _run_nofetch(server, host, text=text)
+
+
+@pytest.mark.parametrize("path", list(AUTO_PULL_ROUTES))
+def test_nofetch_unloads_a_missing_model_whose_request_gets_no_reply(tmp_path, path):
+    server, host = _nofetch_setup(tmp_path)
+    server.auto_pull_paths = {AUTO_PULL_ROUTES[path]}
+    original = server._dispatch
+
+    def dispatch(method, route, payload):
+        reply = original(method, route, payload)
+        if (method, route) == ("POST", AUTO_PULL_ROUTES[path]):
+            assert MISSING in server.loaded
+            raise TimeoutError("timed out")
+        return reply
+
+    server._dispatch = dispatch
+    with pytest.raises(TimeoutError, match="timed out"):
+        _run_nofetch(server, host)
+    assert MISSING not in server.loaded
+
+
+@pytest.mark.parametrize("path", ["inference", "ollama"])
+def test_nofetch_fails_when_a_preplaced_auto_load_runs_on_another_engine(tmp_path, path):
+    server, host = _nofetch_setup(tmp_path)
+    original = server._dispatch
+    serving = {"path": None}
+
+    def dispatch(method, route, payload):
+        if method == "POST" and route in AUTO_PULL_ROUTES.values():
+            serving["path"] = route
+        return original(method, route, payload)
+
+    server._dispatch = dispatch
+
+    def owner_of(executable):
+        return "other-llama" if serving["path"] == AUTO_PULL_ROUTES[path] else "llama.cpp-hip-gfx1151"
+
+    with pytest.raises(AssertionError, match=f"preplaced_{path}: the backend process is owned by other-llama"):
+        _run_nofetch(server, host, owner_of=owner_of)
+    assert MODEL not in server.loaded
+
+
+@pytest.mark.parametrize(("model", "phase"), [(MISSING, "missing_inference"), (MODEL, "preplaced_inference")])
+def test_nofetch_fails_when_a_served_model_is_not_resident(tmp_path, model, phase):
+    server, host = _nofetch_setup(tmp_path)
+    server.auto_pull_paths = {"/chat/completions"}
+    original = server._dispatch
+
+    def dispatch(method, path, payload):
+        reply = original(method, path, payload)
+        if (method, path) == ("POST", "/chat/completions") and payload["model"] == model:
+            del server.loaded[model]
+        return reply
+
+    server._dispatch = dispatch
+    with pytest.raises(AssertionError, match=f"{phase}: {model} is not resident after the request"):
+        _run_nofetch(server, host)
+
+
+def test_nofetch_missing_model_must_not_be_resident(tmp_path):
+    server, host = _nofetch_setup(tmp_path)
+    _make_resident(server, MISSING)
+    with pytest.raises(AssertionError, match=f"missing_model_resident: {MISSING} is already loaded"):
+        _run_nofetch(server, host)
+    assert ("POST", "/load") not in server.calls
+
+
+def test_nofetch_checks_the_preplaced_load_against_the_backend_cache(tmp_path):
+    server, host = _nofetch_setup(tmp_path)
+    fake_text = _fake_text(host)
+    seen = {}
+
+    def text(client, **kwargs):
+        seen.update(kwargs)
+        fake_text(client, **kwargs)
+
+    _run_nofetch(server, host, text=text, backend="vulkan")
+    assert seen["cache_bins"] == (host.cache_dir() / "bin",)
+    assert seen["backend"] == "vulkan"
+
+
+def test_nofetch_charges_a_line_between_the_preplaced_phases_to_the_next_one(tmp_path):
+    server, host = _nofetch_setup(tmp_path)
+    engine_line = "Installing llama-server (version: b1234)"
+    original = server._dispatch
+
+    def dispatch(method, path, payload):
+        if (method, path) == ("GET", f"/models/{MODEL}") and engine_line not in host.journal:
+            # The tool first reads this model after the preplaced_load window closed.
+            host.journal.append(engine_line)
+        return original(method, path, payload)
+
+    server._dispatch = dispatch
+    with pytest.raises(AssertionError, match="preplaced_inference: the service logged 1 engine"):
+        _run_nofetch(server, host)
+
+
+@pytest.mark.parametrize("exc", [live.LemonadeError("unload failed"), live.error.URLError("connection refused")])
+def test_nofetch_unload_errors_do_not_mask_a_phase_failure(tmp_path, capsys, exc):
+    server, host = _nofetch_setup(tmp_path)
+    original = server._dispatch
+
+    def dispatch(method, path, payload):
+        if (method, path) == ("POST", "/unload"):
+            raise exc
+        return original(method, path, payload)
+
+    server._dispatch = dispatch
+    reply = (500, {"error": {"message": "refused"}})
+    _evidence_on(
+        server, host, route="/chat/completions", model=MODEL, journal=[f"Auto-loading model: {MODEL}"], reply=reply
+    )
+    with pytest.raises(AssertionError, match="preplaced_inference: auto-load of .* failed: refused"):
+        _run_nofetch(server, host)
+    assert "model_unload_failed: preplaced_inference: " in capsys.readouterr().out
+
+
+def test_fetch_watch_evidence_errors_do_not_mask_a_phase_failure(tmp_path):
+    host = FakeHost(tmp_path)
+
+    def journal_after(cursor):
+        raise AssertionError("journalctl failed")
+
+    host.journal_after = journal_after
+    with pytest.raises(RuntimeError, match="phase failed"):
+        with _watch(host, tmp_path, expect_log="m"):
+            raise RuntimeError("phase failed")
+    with pytest.raises(AssertionError, match="journalctl failed"):
+        with _watch(host, tmp_path, expect_log="m"):
+            pass

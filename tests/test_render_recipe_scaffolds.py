@@ -1732,8 +1732,7 @@ def _run_lemond_unit_check(unit_path: Path) -> subprocess.CompletedProcess[str]:
         # 30-env-files.conf resets EnvironmentFile=, so it would silently drop
         # an EnvironmentFile= from any upstream drop-in that sorts before it.
         "10-upstream.conf",
-        # The package's own names must not already be taken by upstream.
-        "20-no-remote-model-fetch.conf",
+        # The package's own name must not already be taken by upstream.
         "30-env-files.conf",
         "99-late.conf",
     ],

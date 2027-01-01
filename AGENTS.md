@@ -69,6 +69,9 @@ without chat history.
 - Close out development branches through GitHub pull requests. Push the branch,
   open a PR, follow up on review comments and failing checks, and merge only
   through the protected-branch flow.
+- Publish topic branches with an ordinary `git push`: Provingkit's guarded
+  publisher and Graphite skill refuse a clone whose own Git configuration
+  defines a hook.
 - Use Conventional Commits. A scope is preferred, not required, when it says
   something useful that would otherwise take more room in the summary. Use
   lowercase scopes, and use slashes for nested scopes such as `docs/usage` or

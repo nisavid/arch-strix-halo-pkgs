@@ -5,15 +5,17 @@ Modes that target the running service (``--base-url``):
 
 - ``text``: load a provisioned GGUF on one llama.cpp backend, complete text,
   and prove that the backend process and every ROCm/HIP/ggml/llama shared
-  object it maps belong to repo packages, none from lemond's cache.
+  object it maps belong to repo packages, none from lemond's cache. The load
+  request selects the backend and saves no options, and the model is unloaded
+  when the check is done.
 - ``provenance``: read-only package, file-ownership, and config provenance.
 - ``nofetch``: drive each implicit auto-pull path (``/load``, OpenAI-style
-  inference auto-load, and Ollama auto-load) for a registered but absent model
-  and then for a pre-placed one while watching the service journal, the model
-  and backend caches, and lemond's sockets. The absent model must fail loudly
-  on every path with unchanged caches and no non-loopback connection, and a
-  logged, blackholed download attempt is recorded rather than failed; the
-  pre-placed paths may log no download.
+  inference auto-load, and Ollama auto-load) for a registered model that
+  starts absent and then for a pre-placed one while watching the service
+  journal and the backend cache. No path may download or install a backend,
+  and any model that gets served must run on a packaged llama.cpp. Model
+  downloads are allowed: the absent model's download or refusal is recorded,
+  not judged.
 - ``service-pins``: read-only check that consumer models are pinned and loaded.
 - ``pinned-chat``: verify that an already-pinned, downloaded user model is a
   qwen35 or qwen35moe GGUF, chat through ``/chat/completions``, require the
@@ -34,7 +36,6 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterable, Iterator, Mapping
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -453,6 +454,29 @@ def parse_pacman_info(text: str) -> dict[str, str]:
     return fields
 
 
+def unload_when_done(client: LemonadeClient, model: str, *, required: bool, phase: str | None = None) -> None:
+    """Unload `model`, so that it does not hold a slot after the check.
+
+    `phase` prefixes the printed marker and the error. With `required`, a model
+    that stays resident fails the check. Otherwise the problem is printed, and
+    the failure that is already propagating is kept.
+    """
+    problem = None
+    try:
+        client.request("POST", "/unload", {"model_name": model}, check=False)
+        if loaded_entry(client.get("/health"), model) is not None:
+            problem = "it is still resident"
+    except (LemonadeError, error.URLError, OSError) as exc:
+        problem = scrub_paths(str(exc))
+    if problem is None:
+        print(f"{phase}_model_unloaded_ok" if phase else "model_unloaded_ok")
+        return
+    message = f"{phase + ': ' if phase else ''}{model} could not be unloaded: {problem}"
+    if required:
+        raise AssertionError(message)
+    print(f"model_unload_failed: {message}")
+
+
 def run_text(
     client: LemonadeClient,
     *,
@@ -488,8 +512,9 @@ def run_text(
         print("model_sha256_ok")
     print("model_provisioned_ok")
 
-    was_loaded = loaded_entry(client.get("/health"), model) is not None
+    passed = False
     try:
+        # Without save_options, lemond applies these options to this load only.
         client.post("/load", {"model_name": model, "llamacpp_backend": backend, "ctx_size": ctx_size})
         entry = loaded_entry(client.get("/health"), model)
         if entry is None:
@@ -526,10 +551,9 @@ def run_text(
             cache_bins=cache_bins,
             owner_of=owner_of,
         )
+        passed = True
     finally:
-        if not was_loaded:
-            client.request("POST", "/unload", {"model_name": model}, check=False)
-            print("residency_restored")
+        unload_when_done(client, model, required=passed)
 
 
 def package_alterations(package: str, *, runner: Runner = subprocess.run) -> dict[str, set[str]]:
@@ -580,6 +604,13 @@ def require_unaltered(package: str, *, runner: Runner = subprocess.run) -> None:
     if altered:
         detail = "; ".join(f"{path.lstrip('/')} ({', '.join(sorted(reasons[path]))})" for path in altered)
         raise AssertionError(f"pacman -Qkk {package} reported altered files: {detail}")
+
+
+def require_engine_fetch_disabled(config: Mapping[str, Any]) -> None:
+    value = config.get("no_fetch_executables")
+    if value is not True:
+        raise AssertionError(f"service config no_fetch_executables is {value!r}, expected true")
+    print("engine_fetch_disabled_ok")
 
 
 def run_provenance(
@@ -634,10 +665,7 @@ def run_provenance(
     print("package_files_unaltered_ok")
 
     config = client.get("/internal/config")
-    for key in ("offline", "no_fetch_executables"):
-        if config.get(key) is not True:
-            raise AssertionError(f"service config {key} is {config.get(key)!r}, expected true")
-    print("offline_config_ok")
+    require_engine_fetch_disabled(config)
     llamacpp = config.get("llamacpp") or {}
     for backend, expected in BACKEND_PACKAGES.items():
         value = str(llamacpp.get(f"{backend}_bin", ""))
@@ -655,67 +683,29 @@ def run_provenance(
     print("provenance_ok")
 
 
-# --- No-fetch evidence (service) --------------------------------------------
+# --- No engine fetch (service) -----------------------------------------------
 
-# llama-server reads MODEL_ENDPOINT ahead of HF_ENDPOINT, so check all three.
-BLACKHOLE_ENV_KEYS = ("HF_ENDPOINT", "MODELSCOPE_ENDPOINT", "MODEL_ENDPOINT")
 SYSTEMD_UNIT_DIR_ENV_KEYS = frozenset({"CACHE_DIRECTORY", "STATE_DIRECTORY", "RUNTIME_DIRECTORY"})
-# Log lines that the candidate emits only while downloading or installing a
-# model or backend. "downloaded=" and "already downloaded" do not match.
+# Log lines that lemond emits while downloading or installing a model or
+# backend. "downloaded=" and "already downloaded" do not match. Neither does the
+# bare "Installing <recipe>:<backend>", which lemond logs at debug level on
+# every load, before it checks for an installed backend; a real install always
+# logs another line that matches.
 FETCH_LOG_RE = re.compile(
     r"(?i)(?:\bdownloading\b|download complete|\bdownloaded(?::| archive| tarball)"
     r"|all files downloaded|not cached, downloading|fetching repository"
-    r"|\binstalling\b|installation complete|\bupgrading\b|\breinstalling\b)"
+    r"|\binstalling\b(?! [\w.-]+:[\w.-]+\s*$)|installation complete|\bupgrading\b|\breinstalling\b"
+    r"|\bpulling\b(?! it first\b)|\binstalled [\w.-]+:[\w.-]+ as )"
 )
-SS_USERS_RE = re.compile(r"pid=(\d+)")
-
-
-def _peer_host_port(address: str) -> tuple[str, str]:
-    host, _, port = address.rpartition(":")
-    host = host.strip("[]").split("%", 1)[0]
-    return host, port
-
-
-def is_loopback_host(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    mapped = getattr(address, "ipv4_mapped", None)
-    return (mapped or address).is_loopback
-
-
-def blackhole_ports(env: Mapping[str, str]) -> set[str]:
-    """Require every download endpoint to point at loopback; return its ports."""
-    ports: set[str] = set()
-    for key in BLACKHOLE_ENV_KEYS:
-        value = env.get(key, "")
-        parsed = parse.urlsplit(value)
-        if not parsed.hostname or not is_loopback_host(parsed.hostname):
-            raise AssertionError(
-                f"endpoint_blackhole_missing: the service's {key} must name a loopback "
-                "endpoint so a download attempt cannot leave the host"
-            )
-        ports.add(str(parsed.port or (443 if parsed.scheme == "https" else 80)))
-    return ports
-
-
-def parse_ss(text: str) -> list[dict[str, Any]]:
-    """Parse `ss -tanpH` rows into state, local port, peer, and owning pids."""
-    rows = []
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) < 5:
-            continue
-        local_port = _peer_host_port(fields[3])[1]
-        host, port = _peer_host_port(fields[4])
-        pids = {int(pid) for pid in SS_USERS_RE.findall(" ".join(fields[5:]))}
-        rows.append(
-            {"state": fields[0], "local_port": local_port, "peer_host": host, "peer_port": port, "pids": pids}
-        )
-    return rows
+# The model half of those lines. Every other match counts as an engine fetch.
+# A message with none of the words above is not detected, so compare both
+# patterns with lemond's log messages when the packaged release changes.
+MODEL_DOWNLOAD_LOG_RE = re.compile(
+    r"(?i)(?:model not (?:cached|downloaded), downloading|model download complete"
+    r"|\bdownloading (?:model|component): |\bdownloading \d+ component|\bdownloading: "
+    r"|\bdownloaded: |all files downloaded|fetching repository"
+    r"|\bpulling (?:flm )?model(?:: | with flm: ))"
+)
 
 
 def snapshot_tree(root: Path) -> dict[str, tuple[Any, ...]]:
@@ -747,7 +737,7 @@ def tree_changes(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[st
 
 
 class ServiceHost:
-    """Read-only views of the systemd service: pids, env, journal, sockets, caches."""
+    """Read-only views of the systemd service: main pid, env, journal, cache dir."""
 
     def __init__(self, service: str, *, runner: Runner = subprocess.run, proc_root: Path = Path("/proc")) -> None:
         self.service = service
@@ -765,20 +755,8 @@ class ServiceHost:
             raise AssertionError(f"{self.service} has no running main process")
         return pid
 
-    def process_tree(self, pid: int) -> set[int]:
-        pids, pending = set(), [pid]
-        while pending:
-            current = pending.pop()
-            pids.add(current)
-            for children in (self.proc_root / str(current) / "task").glob("*/children"):
-                try:
-                    pending += [int(child) for child in children.read_text().split()]
-                except OSError:
-                    continue
-        return pids
-
-    def effective_env(self, keys: tuple[str, ...]) -> tuple[dict[str, str], str]:
-        """Read only `keys`, and say where they came from.
+    def service_env(self, keys: tuple[str, ...]) -> dict[str, str]:
+        """Read only `keys` from the service's environment.
 
         The running lemond's /proc environ is the effective value, because an
         owner env file (conf.d/*.conf, /etc/default/lemond) overrides the
@@ -788,24 +766,15 @@ class ServiceHost:
         try:
             raw = (self.proc_root / str(self.main_pid()) / "environ").read_bytes()
         except OSError:
-            env: dict[str, str] = {}
-            for item in shlex.split(self.show("Environment")):
-                key, sep, value = item.partition("=")
-                if sep and key in keys:
-                    env[key] = value
-            return env, "unit_config"
+            items = shlex.split(self.show("Environment"))
+        else:
+            items = [item.decode("utf-8", errors="replace") for item in raw.split(b"\0")]
         env = {}
-        for item in raw.split(b"\0"):
-            key, sep, value = item.decode("utf-8", errors="replace").partition("=")
+        for item in items:
+            key, sep, value = item.partition("=")
             if sep and key in keys:
                 env[key] = value
-        return env, "effective"
-
-    def service_env(self, keys: tuple[str, ...]) -> dict[str, str]:
-        return self.effective_env(keys)[0]
-
-    def endpoint_env(self) -> tuple[dict[str, str], str]:
-        return self.effective_env(BLACKHOLE_ENV_KEYS)
+        return env
 
     def cache_dir(self) -> Path:
         """The service's cache dir, in the order lemond resolves it.
@@ -826,9 +795,6 @@ class ServiceHost:
         if unit_dirs:
             return Path("/var/cache") / unit_dirs[0].split(":", 1)[0]
         return Path(pwd.getpwnam(self.show("User") or "root").pw_dir) / ".cache" / "lemonade"
-
-    def sockets(self) -> list[dict[str, Any]]:
-        return parse_ss(run_command(["ss", "-tanpH"], runner=self.runner))
 
     def _journal_entries(self, *extra: str) -> list[tuple[str, str]]:
         output = run_command(
@@ -860,7 +826,7 @@ _CAPTURE = object()
 
 
 class FetchWatch:
-    """Observe one phase: cache trees, service journal, and lemond-tree sockets.
+    """Observe one phase: the backend cache and the service journal.
 
     Phase journal windows are contiguous and bounded by journal cursors. A
     window starts at `start_cursor` (by default, the newest entry when the
@@ -868,67 +834,35 @@ class FetchWatch:
     phase's own line has landed; with `settle`, it then stays open until the
     journal has been quiet for `settle` seconds, capped at `journal_timeout`.
     The next phase starts at `end_cursor`, so every journal line is charged to
-    exactly one phase.
+    exactly one phase. Every phase compares the backend cache with the same
+    `baseline` listing, so a change between two phases is reported too.
     """
 
     def __init__(
         self,
         host: ServiceHost,
         *,
-        caches: Mapping[str, Path],
-        blackhole: set[str],
+        backend_cache: Path,
+        baseline: Mapping[str, Any],
         expect_log: str,
-        interval: float = 0.2,
         journal_timeout: float = 10.0,
         settle: float = 0.0,
         start_cursor: Any = _CAPTURE,
     ) -> None:
         self.host = host
+        self.backend_cache = backend_cache
+        self.baseline = baseline
         self.expect_log = expect_log
         self.journal_timeout = journal_timeout
         self.settle = settle
         self.start_cursor = start_cursor
         self.end_cursor = start_cursor
-        self.caches = caches
-        self.blackhole = blackhole
-        self.interval = interval
-        self.remote: set[tuple[str, str]] = set()
-        self.blackhole_hits = 0
-        self.samples = 0
         self.journal: list[str] = []
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self.error: BaseException | None = None
-
-    def sample(self) -> None:
-        tree = self.host.process_tree(self.host.main_pid())
-        rows = self.host.sockets()
-        # Clients may reach the service over the LAN; accepted connections are not fetches.
-        listen_ports = {r["local_port"] for r in rows if r["state"] == "LISTEN" and r["pids"] & tree}
-        for row in rows:
-            if row["state"] == "LISTEN" or not row["pids"] & tree or row["local_port"] in listen_ports:
-                continue
-            if not is_loopback_host(row["peer_host"]):
-                self.remote.add((row["peer_host"], row["peer_port"]))
-            elif row["peer_port"] in self.blackhole:
-                self.blackhole_hits += 1
-        self.samples += 1
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self.sample()
-            except BaseException as exc:  # noqa: BLE001 - surfaced by verify().
-                self.error = exc
-                return
-            self._stop.wait(self.interval)
 
     def __enter__(self) -> "FetchWatch":
-        self.before = {name: snapshot_tree(path) for name, path in self.caches.items()}
         if self.start_cursor is _CAPTURE:
             self.start_cursor = self.host.journal_cursor()
         self.end_cursor = self.start_cursor
-        self._thread.start()
         return self
 
     def _read_journal(self) -> None:
@@ -952,14 +886,8 @@ class FetchWatch:
             time.sleep(min(0.2, max(self.settle, 0.01)))
 
     def _collect(self) -> None:
-        # Sockets are sampled until the journal window closes, settle included.
-        try:
-            self._read_journal()
-        finally:
-            self._stop.set()
-            self._thread.join(timeout=30.0)
-        self.sample()
-        self.after = {name: snapshot_tree(path) for name, path in self.caches.items()}
+        self._read_journal()
+        self.after = snapshot_tree(self.backend_cache)
 
     def __exit__(self, exc_type: Any, *exc_info: Any) -> None:
         try:
@@ -969,60 +897,45 @@ class FetchWatch:
                 raise
             # Never mask the phase's own failure with an evidence-collection error.
 
-    def verify(self, phase: str, *, record_blackholed_attempt: bool = False) -> None:
-        """Fail on fetch evidence; optionally record a blackholed attempt instead.
-
-        With `record_blackholed_attempt`, download log lines and connects to the
-        loopback blackhole are printed as an observation, not a failure. Cache
-        changes and non-loopback connections still fail. A phase prints either
-        `<phase>_no_fetch_log_ok` or `<phase>_blackholed_fetch_attempt_recorded`,
-        never both.
-        """
-        if self.error is not None:
-            raise AssertionError(f"{phase}: socket sampling failed: {self.error}")
+    def verify(self, phase: str) -> None:
+        """Fail on evidence of an engine fetch; count model download lines."""
         if not any(self.expect_log in line for line in self.journal):
             raise AssertionError(
                 f"{phase}: the service journal has no line naming {self.expect_log}; "
                 "run with access to the system journal"
             )
         fetch_lines = [line for line in self.journal if FETCH_LOG_RE.search(line)]
+        engine_lines = [line for line in fetch_lines if not MODEL_DOWNLOAD_LOG_RE.search(line)]
         print(f"{phase}_journal_lines", len(self.journal))
-        print(f"{phase}_fetch_log_lines", len(fetch_lines))
-        if fetch_lines and not record_blackholed_attempt:
-            raise AssertionError(f"{phase}: the service logged {len(fetch_lines)} download or install lines")
-        for name in self.caches:
-            changes = tree_changes(self.before[name], self.after[name])
-            print(f"{phase}_{name}_entries", len(self.after[name]), f"changed={len(changes)}")
-            if changes:
-                raise AssertionError(f"{phase}: {name} changed in {len(changes)} entries")
-            print(f"{phase}_{name}_unchanged_ok")
-        print(f"{phase}_socket_samples", self.samples)
-        print(f"{phase}_remote_connections", len(self.remote))
-        print(f"{phase}_blackhole_connects", self.blackhole_hits)
-        if self.remote:
-            raise AssertionError(f"{phase}: lemond connected to {len(self.remote)} non-loopback peers")
-        if self.blackhole_hits and not record_blackholed_attempt:
-            raise AssertionError(f"{phase}: lemond connected to the download blackhole")
-        if fetch_lines or self.blackhole_hits:
-            print(
-                f"{phase}_blackholed_fetch_attempt_recorded",
-                f"log_lines={len(fetch_lines)}",
-                f"blackhole_connects={self.blackhole_hits}",
-            )
-        else:
-            print(f"{phase}_no_fetch_log_ok")
-        print(f"{phase}_no_remote_connection_ok")
+        print(f"{phase}_model_download_log_lines", len(fetch_lines) - len(engine_lines))
+        print(f"{phase}_engine_fetch_log_lines", len(engine_lines))
+        if engine_lines:
+            raise AssertionError(f"{phase}: the service logged {len(engine_lines)} engine download or install lines")
+        print(f"{phase}_no_engine_fetch_log_ok")
+        changes = tree_changes(self.baseline, self.after)
+        print(f"{phase}_backend_cache_entries", len(self.after), f"changed={len(changes)}")
+        if changes:
+            raise AssertionError(f"{phase}: backend_cache changed in {len(changes)} entries")
+        print(f"{phase}_backend_cache_unchanged_ok")
 
 
-def require_socket_attribution(host: ServiceHost) -> None:
-    """ss -p must see lemond's own sockets, or an empty sample would prove nothing."""
-    tree = host.process_tree(host.main_pid())
-    if not any(row["pids"] & tree for row in host.sockets()):
-        raise AssertionError(
-            "network_attribution_unavailable: ss -p cannot see lemond's sockets; "
-            "run with privileges that let ss attribute the service's sockets"
-        )
-    print("network_attribution_ok")
+def require_packaged_engine(
+    client: LemonadeClient,
+    phase: str,
+    model: str,
+    *,
+    owner_of: Callable[[str], str],
+    executable_of: Callable[[int], str],
+) -> None:
+    """`model` must be resident on a backend process that a llama.cpp package owns."""
+    entry = loaded_entry(client.get("/health"), model)
+    if entry is None:
+        raise AssertionError(f"{phase}: {model} is not resident after the request")
+    owner = owner_of(executable_of(int(entry["pid"])))
+    print(f"{phase}_backend_package", owner)
+    if owner not in BACKEND_PACKAGES.values():
+        raise AssertionError(f"{phase}: the backend process is owned by {owner}, not a packaged llama.cpp")
+    print(f"{phase}_backend_package_ok")
 
 
 # A registered but absent model for the missing phases. The default is a small
@@ -1030,8 +943,8 @@ def require_socket_attribution(host: ServiceHost) -> None:
 DEFAULT_MISSING_MODEL = "Tiny-Test-Model-GGUF"
 MISSING_MODEL_ENV = "LEMONADE_NOFETCH_MISSING_MODEL"
 
-# The candidate's three implicit auto-pull paths. Each one downloads a
-# registered model that is not cached before loading it, even with offline=true.
+# lemond's three implicit auto-pull paths. Each one downloads a registered
+# model that is not cached before loading it.
 AUTO_PULL_PATHS = ("load", "inference", "ollama")
 AUTO_PULL_PROMPT = "Reply with one word."
 
@@ -1099,29 +1012,21 @@ def run_nofetch(
     expect_checkpoint: str | None,
     expect_sha256: str | None,
     repo: str = "strix-halo-gfx1151",
-    interval: float = 0.2,
     journal_timeout: float = 10.0,
     journal_settle: float = 3.0,
     text: Callable[..., None] = run_text,
+    owner_of: Callable[[str], str] = package_owner,
+    executable_of: Callable[[int], str] = process_executable,
 ) -> None:
-    config = client.get("/internal/config")
-    for key in ("offline", "no_fetch_executables"):
-        if config.get(key) is not True:
-            raise AssertionError(f"service config {key} is {config.get(key)!r}, expected true")
-    print("offline_config_ok")
-    endpoint_env, endpoint_source = host.endpoint_env()
-    print("endpoint_blackhole_source", endpoint_source)
-    blackhole = blackhole_ports(endpoint_env)
-    print("endpoint_blackhole_ok")
-    require_socket_attribution(host)
+    require_engine_fetch_disabled(client.get("/internal/config"))
 
-    # The missing phases must reach the candidate's download path, so the model
-    # has to be registered with the service and not downloaded.
+    # The missing phases must reach lemond's download path, so the model has to
+    # be registered with the service and not downloaded.
     status, payload = client.request("GET", f"/models/{quote_model(missing_model)}", check=False)
     if status >= 400:
         raise AssertionError(
             f"missing_model_unregistered: GET /models/{missing_model} returned {status}; "
-            "pick a model the candidate registers so each path reaches its download path "
+            "pick a model the service registers so each path reaches its download path "
             f"and pass it with --missing-model or {MISSING_MODEL_ENV}"
         )
     print("missing_model_registered_ok")
@@ -1136,52 +1041,62 @@ def run_nofetch(
     if loaded_entry(client.get("/health"), missing_model) is not None:
         raise AssertionError(f"missing_model_resident: {missing_model} is already loaded")
 
-    storage = (client.get("/system-info").get("model_storage") or {}).get("path")
-    if not storage:
-        raise AssertionError("system-info reports no model_storage path")
     cache_dir = host.cache_dir()
-    caches = {"model_cache": Path(str(storage)), "backend_cache": cache_dir / "bin"}
-    scrub_roots = {**caches, "lemonade_cache": cache_dir}
+    backend_cache = cache_dir / "bin"
+    scrub_roots = {"backend_cache": backend_cache, "lemonade_cache": cache_dir}
 
     def watch(phase_model: str, start_cursor: Any, *, settle: bool = False) -> FetchWatch:
         return FetchWatch(
-            host, caches=caches, blackhole=blackhole, expect_log=phase_model,
-            interval=interval, journal_timeout=journal_timeout,
-            settle=journal_settle if settle else 0.0, start_cursor=start_cursor,
+            host, backend_cache=backend_cache, baseline=baseline, expect_log=phase_model,
+            journal_timeout=journal_timeout, settle=journal_settle if settle else 0.0, start_cursor=start_cursor,
         )
 
+    def require_engine(phase: str, phase_model: str) -> None:
+        require_packaged_engine(client, phase, phase_model, owner_of=owner_of, executable_of=executable_of)
+
     # Phase windows are contiguous: each one starts at the previous one's end
-    # cursor, so every journal line is charged to exactly one phase. The missing
-    # phases run first and the last one settles: a late missing attempt lands in
-    # a later missing window, where it is recorded, or in a strict pre-placed
-    # window, where it fails. A late pre-placed line is never recorded.
+    # cursor, so every journal line is checked in exactly one phase. The last
+    # window settles, so a late line from any phase is still checked.
     cursor: Any = _CAPTURE
+    baseline = snapshot_tree(backend_cache)
 
-    # Ruling for candidate 3d5991033 (#138): offline=true does not stop the
-    # implicit auto-pull of a registered-but-absent model on any path. A path
-    # passes when the request fails loudly, the caches are unchanged, and lemond
-    # made no non-loopback connection; a logged, blackholed attempt is recorded.
-    for path in AUTO_PULL_PATHS:
-        name = f"missing_{path}"
-        with watch(missing_model, cursor, settle=path == AUTO_PULL_PATHS[-1]) as phase:
-            refusal = request_refusal(*send_auto_pull(client, path, missing_model, ctx_size=ctx_size))
-            if refusal is None:
-                client.request("POST", "/unload", {"model_name": missing_model}, check=False)
-        cursor = phase.end_cursor
-        print(f"{name}_refusal", json.dumps(scrub_paths(refusal, scrub_roots) if refusal else refusal))
-        if refusal is None:
-            raise AssertionError(f"{name}: {missing_model} was admitted; it was fetched")
-        if loaded_entry(client.get("/health"), missing_model) is not None:
-            raise AssertionError(f"{name}: {missing_model} became resident after a refused request")
-        print(f"{name}_refused_ok")
-        phase.verify(name, record_blackholed_attempt=True)
-
-    # Every path must actually auto-load, so the pre-placed model starts unloaded.
+    # A missing-model load can displace the pre-placed model, so read its
+    # residency before the first phase.
     initial = loaded_entry(client.get("/health"), model)
-    if initial is not None:
-        client.post("/unload", {"model_name": model})
     phases_ok = False
     try:
+        # The service may download the missing model or fail to, for example when
+        # the host has no network. Either is recorded. Once one path has
+        # downloaded the model, the later paths start from the downloaded copy.
+        for path in AUTO_PULL_PATHS:
+            name = f"missing_{path}"
+            downloaded = bool(model_info(client, missing_model).get("downloaded"))
+            print(f"{name}_model_downloaded_before", str(downloaded).lower())
+            with watch(missing_model, cursor) as phase:
+                loaded = checked = False
+                try:
+                    refusal = request_refusal(*send_auto_pull(client, path, missing_model, ctx_size=ctx_size))
+                    # A request can fail after its load succeeded, so go by residency too.
+                    loaded = refusal is None or loaded_entry(client.get("/health"), missing_model) is not None
+                    if loaded:
+                        require_engine(name, missing_model)
+                    checked = True
+                finally:
+                    # Without a reply, the model may be loaded all the same.
+                    if loaded or not checked:
+                        unload_when_done(client, missing_model, required=checked, phase=name)
+            cursor = phase.end_cursor
+            if refusal is None:
+                print(f"{name}_served")
+            else:
+                print(f"{name}_refusal", json.dumps(scrub_paths(refusal, scrub_roots)))
+            phase.verify(name)
+        if model_info(client, missing_model).get("downloaded"):
+            print("missing_model_left_downloaded", missing_model)
+
+        # Every path must actually auto-load, so the pre-placed model starts unloaded.
+        if loaded_entry(client.get("/health"), model) is not None:
+            unload_when_done(client, model, required=True, phase="preplaced_initial")
         with watch(model, cursor) as phase:
             text(
                 client,
@@ -1191,23 +1106,29 @@ def run_nofetch(
                 expect_checkpoint=expect_checkpoint,
                 expect_sha256=expect_sha256,
                 repo=repo,
-                cache_bins=(caches["backend_cache"],),
+                cache_bins=(backend_cache,),
             )
         cursor = phase.end_cursor
         phase.verify("preplaced_load")
 
         for path in AUTO_PULL_PATHS[1:]:
             name = f"preplaced_{path}"
+            # lemond downloads only a model that is not downloaded, so this
+            # proves that the request serves the copy verified above.
+            if not model_info(client, model).get("downloaded"):
+                raise AssertionError(f"{name}: {model} is no longer downloaded")
+            print(f"{name}_model_provisioned_ok")
             # The last window closes only after the journal has been quiet.
             with watch(model, cursor, settle=path == AUTO_PULL_PATHS[-1]) as phase:
+                checked = False
                 try:
                     refusal = request_refusal(*send_auto_pull(client, path, model, ctx_size=ctx_size))
                     if refusal is not None:
                         raise AssertionError(f"{name}: auto-load of {model} failed: {scrub_paths(refusal, scrub_roots)}")
-                    if loaded_entry(client.get("/health"), model) is None:
-                        raise AssertionError(f"{name}: {model} is not resident after the request")
+                    require_engine(name, model)
+                    checked = True
                 finally:
-                    client.request("POST", "/unload", {"model_name": model}, check=False)
+                    unload_when_done(client, model, required=checked, phase=name)
             cursor = phase.end_cursor
             print(f"{name}_autoload_ok")
             phase.verify(name)
@@ -1215,7 +1136,7 @@ def run_nofetch(
     finally:
         if initial is not None:
             restore_preplaced_residency(client, model, initial, phases_ok=phases_ok, scrub_roots=scrub_roots)
-    print("no_fetch_ok")
+    print("no_engine_fetch_ok")
 
 
 # --- Consumer pins (service, read-only) --------------------------------------
