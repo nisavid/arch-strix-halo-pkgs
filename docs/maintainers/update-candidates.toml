@@ -5466,8 +5466,8 @@ patch_carry_overlap = true
 package_source_update_needed = false
 host_validation_needed = true
 next_gate_kind = "github_issue"
-next_gate_issue = 120
-next_gate_label = "Decide whether 4.9.5 can be adopted under #120 while the Open WebUI speech-to-text re-smoke stays with generation C"
+next_gate_issue = 117
+next_gate_label = "Open WebUI speech-to-text check on 4.9.5 after generation C is active"
 last_reviewed = "2027-01-02"
 
 [candidates."lemonade-fork-3df36c4-upstream-2026.42.1"]
