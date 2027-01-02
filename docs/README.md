@@ -6,7 +6,7 @@ serves a different reader.
 
 ## If You Want To Install Or Operate The Stack
 
-- [Local Repo Usage](usage/local-repo.md) explains how to publish `repo/x86_64`,
+- [Local Repo Usage](usage/local-repo.md) explains how to publish packages,
   enable the local pacman repo, install packages, repair a rebuilt package, use
   `amerge`, and run tracked inference scenarios.
 - [Current State](maintainers/current-state.md) records what has passed on the

@@ -19,13 +19,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 AMERGE = REPO_ROOT / "tools/amerge"
 MODULE_PATH = REPO_ROOT / "tools/amerge_lib.py"
 
+pytestmark = pytest.mark.usefixtures("no_real_sudo")
+
 
 def run_amerge(
     *args: str,
     input_text: str | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    command_env = {"PYTHONPYCACHEPREFIX": "/tmp", "TERM": "xterm-256color"}
+    command_env = {
+        "PATH": os.environ["PATH"],
+        "PYTHONPYCACHEPREFIX": "/tmp",
+        "TERM": "xterm-256color",
+    }
     command_env.update(env or {})
     return subprocess.run(
         [sys.executable, str(AMERGE), *args],
@@ -198,6 +204,7 @@ def test_deps_expands_rebuild_selection_to_dependencies(tmp_path: Path):
     ]
     step_labels = [step["label"] for step in payload["steps"]]
     assert step_labels == [
+        "check working repo against published repo",
         "build therock-gfx1151",
         "publish therock-gfx1151",
         "install build prerequisites: rocm-core-gfx1151",
@@ -250,6 +257,7 @@ def test_selected_split_root_installs_dependency_outputs_for_later_builds(tmp_pa
     ]
     step_labels = [step["label"] for step in payload["steps"]]
     assert step_labels == [
+        "check working repo against published repo",
         "build therock-gfx1151",
         "publish therock-gfx1151",
         "install build prerequisites: rocblas-gfx1151",
@@ -257,7 +265,7 @@ def test_selected_split_root_installs_dependency_outputs_for_later_builds(tmp_pa
         "publish python-leaf-gfx1151",
         "install selected outputs: rocm-core-gfx1151 python-leaf-gfx1151",
     ]
-    assert payload["steps"][2]["commands"][0]["argv"][-1:] == ["rocblas-gfx1151"]
+    assert payload["steps"][3]["commands"][0]["argv"][-1:] == ["rocblas-gfx1151"]
     assert payload["steps"][-1]["commands"][0]["argv"][-2:] == [
         "rocm-core-gfx1151",
         "python-leaf-gfx1151",
@@ -283,6 +291,7 @@ def test_run_batches_prerequisites_for_ready_build_frontier(tmp_path: Path):
     assert result.returncode == 0
     payload = json.loads(result.stdout)
     assert [step["label"] for step in payload["steps"]] == [
+        "check working repo against published repo",
         "build therock-gfx1151",
         "publish therock-gfx1151",
         "install build prerequisites: rocblas-gfx1151 rocm-core-gfx1151",
@@ -292,7 +301,7 @@ def test_run_batches_prerequisites_for_ready_build_frontier(tmp_path: Path):
         "publish python-beta-gfx1151",
         "install selected outputs: python-alpha-gfx1151 python-beta-gfx1151",
     ]
-    assert payload["steps"][2]["commands"][0]["argv"][-2:] == [
+    assert payload["steps"][3]["commands"][0]["argv"][-2:] == [
         "rocblas-gfx1151",
         "rocm-core-gfx1151",
     ]
@@ -316,6 +325,7 @@ def test_run_batches_independent_targets_into_final_install(tmp_path: Path):
     assert result.returncode == 0
     payload = json.loads(result.stdout)
     assert [step["label"] for step in payload["steps"]] == [
+        "check working repo against published repo",
         "build python-alpha-gfx1151",
         "publish python-alpha-gfx1151",
         "build python-beta-gfx1151",
@@ -349,6 +359,7 @@ def test_rdeps_expands_rebuild_selection_to_reverse_dependencies(tmp_path: Path)
     ]
     step_labels = [step["label"] for step in payload["steps"]]
     assert step_labels == [
+        "check working repo against published repo",
         "build python-core-gfx1151",
         "publish python-core-gfx1151",
         "install build prerequisites: python-core-gfx1151",
@@ -359,8 +370,8 @@ def test_rdeps_expands_rebuild_selection_to_reverse_dependencies(tmp_path: Path)
         "publish python-app-gfx1151",
         "install selected outputs: python-app-gfx1151",
     ]
-    assert payload["steps"][2]["commands"][0]["argv"][-1:] == ["python-core-gfx1151"]
-    assert payload["steps"][5]["commands"][0]["argv"][-1:] == ["python-leaf-gfx1151"]
+    assert payload["steps"][3]["commands"][0]["argv"][-1:] == ["python-core-gfx1151"]
+    assert payload["steps"][6]["commands"][0]["argv"][-1:] == ["python-leaf-gfx1151"]
     assert payload["steps"][-1]["commands"][0]["argv"][-1:] == ["python-app-gfx1151"]
     assert payload["merge_plan"]["install_outputs"] == [
         "python-core-gfx1151",
@@ -404,22 +415,19 @@ def test_deploy_subcommand_publishes_then_installs_selected_outputs(tmp_path: Pa
     assert payload["merge_plan"]["install_outputs"] == ["python-app-gfx1151"]
     step_labels = [step["label"] for step in payload["steps"]]
     assert step_labels == [
+        "check working repo against published repo",
         "publish python-app-gfx1151",
         "install selected outputs: python-app-gfx1151",
     ]
-    assert payload["steps"][0]["kind"] == "publish"
-    assert payload["steps"][1]["kind"] == "install"
-    assert "--require-packagelist" in payload["steps"][0]["commands"][0]["argv"]
+    assert [step["kind"] for step in payload["steps"]] == ["check", "publish", "install"]
+    assert "--require-packagelist" in payload["steps"][1]["commands"][0]["argv"]
     assert payload["config"]["publish_root"] == "/srv/pacman/strix-halo-gfx1151/x86_64"
     assert "nisavid" not in payload["config"]["publish_root"]
-    assert payload["steps"][0]["commands"][1]["argv"] == [
-        "sudo",
-        "-n",
-        "install",
-        "-d",
-        "/srv/pacman/strix-halo-gfx1151/x86_64",
-    ]
-    assert payload["steps"][1]["commands"][0]["argv"] == [
+    publish_command = payload["steps"][1]["commands"][1]
+    assert publish_command["privileged"]
+    assert publish_command["argv"][1].endswith("/tools/publish_pacman_repo.py")
+    assert publish_command["argv"][-2:] == ["--sudo", "python-app-gfx1151"]
+    assert payload["steps"][2]["commands"][0]["argv"] == [
         "sudo",
         "-n",
         "pacman",
@@ -464,7 +472,12 @@ def test_deploy_recipe_split_root_installs_all_declared_outputs(tmp_path: Path):
         "ctranslate2-gfx1151",
         "python-ctranslate2-gfx1151",
     ]
-    assert payload["steps"][1]["commands"][0]["argv"][-2:] == [
+    assert payload["steps"][1]["commands"][1]["argv"][-3:] == [
+        "--sudo",
+        "ctranslate2-gfx1151",
+        "python-ctranslate2-gfx1151",
+    ]
+    assert payload["steps"][2]["commands"][0]["argv"][-2:] == [
         "ctranslate2-gfx1151",
         "python-ctranslate2-gfx1151",
     ]
@@ -515,7 +528,7 @@ def test_installed_selector_keeps_primary_split_output_precise(tmp_path: Path):
     assert result.returncode == 0
     payload = json.loads(result.stdout)
     assert payload["merge_plan"]["install_outputs"] == ["ctranslate2-gfx1151"]
-    assert payload["steps"][1]["commands"][0]["argv"][-1] == "ctranslate2-gfx1151"
+    assert payload["steps"][2]["commands"][0]["argv"][-1] == "ctranslate2-gfx1151"
 
 
 def test_prompt_installed_selection_keeps_primary_split_output_precise(
@@ -597,10 +610,11 @@ def test_deploy_subcommand_keeps_explicit_split_output_precise(tmp_path: Path):
     assert payload["merge_plan"]["build_roots"] == ["therock-gfx1151"]
     assert payload["merge_plan"]["install_outputs"] == ["rocm-core-gfx1151"]
     assert [step["label"] for step in payload["steps"]] == [
+        "check working repo against published repo",
         "publish therock-gfx1151",
         "install selected outputs: rocm-core-gfx1151",
     ]
-    assert payload["steps"][1]["commands"][0]["argv"][-1] == "rocm-core-gfx1151"
+    assert payload["steps"][2]["commands"][0]["argv"][-1] == "rocm-core-gfx1151"
 
 
 def test_tree_preview_uses_unicode_tree_characters(tmp_path: Path):
@@ -1069,7 +1083,7 @@ def test_publish_steps_require_current_packagelist_artifacts(tmp_path: Path):
 
     assert result.returncode == 0
     payload = json.loads(result.stdout)
-    update_command = payload["steps"][0]["commands"][0]["argv"]
+    update_command = payload["steps"][1]["commands"][0]["argv"]
     assert "--require-packagelist" in update_command
 
 
@@ -1221,10 +1235,10 @@ def test_foreign_publish_root_can_be_explicitly_overridden(tmp_path: Path):
     assert result.returncode == 0
     payload = json.loads(result.stdout)
     assert payload["config"]["publish_root"] == "/srv/pacman/nisavid/x86_64"
-    update_command = payload["steps"][0]["commands"][0]["argv"]
-    assert "--repo-name" in update_command
-    assert update_command[update_command.index("--repo-name") + 1] == "nisavid"
-    assert "--allow-foreign-repo-name" in update_command
+    for command in payload["steps"][1]["commands"]:
+        argv = command["argv"]
+        assert argv[argv.index("--repo-name") + 1] == "nisavid"
+        assert "--allow-foreign-repo-name" in argv
 
 
 def test_repo_name_from_publish_root_only_reads_srv_pacman_paths():
@@ -1411,6 +1425,57 @@ def test_running_command_is_recorded_before_it_exits(tmp_path: Path):
         thread.join(timeout=5)
 
     assert result == {"exit_status": 0}
+
+
+@pytest.mark.parametrize("command", ["run", "publish", "deploy"])
+def test_publishing_plans_check_first_and_never_sync_the_working_repo(
+    tmp_path: Path, command: str
+):
+    result = run_amerge(
+        command,
+        "--dry-run",
+        "--json",
+        "--all",
+        "--packages-root",
+        str(graph_fixture(tmp_path)),
+    )
+
+    assert result.returncode == 0
+    steps = json.loads(result.stdout)["steps"]
+    assert steps[0]["kind"] == "check"
+    assert steps[0]["commands"][0]["argv"][-1] == "--check"
+    assert not steps[0]["commands"][0]["privileged"]
+    argvs = [item["argv"] for step in steps for item in step["commands"]]
+    assert not [argv for argv in argvs if "rsync" in argv or "--delete" in argv]
+
+
+def test_resume_refuses_a_saved_plan_that_syncs_the_working_repo(tmp_path: Path, capsys):
+    module = load_module()
+    marker = tmp_path / "ran"
+    plan = {
+        "schema_version": 1,
+        "plan_id": "20260922T120000-deadbeef",
+        "steps": [
+            {
+                "id": "0001-publish-demo",
+                "label": "publish demo",
+                "kind": "publish",
+                "root": "demo",
+                "commands": [
+                    {"argv": ["touch", str(marker)], "cwd": None},
+                    {"argv": ["false", "rsync", "-a", "--delete", "a/", "b/"], "cwd": None},
+                ],
+            }
+        ],
+    }
+    state_root = tmp_path / "state"
+    plan_dir = module.save_new_plan(plan, state_root)
+
+    assert module.main(["resume", "deadbeef", "--state-root", str(state_root)]) == 1
+    assert "Start a new plan" in capsys.readouterr().err
+    assert not marker.exists()
+    state = json.loads((plan_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["status"] == "pending"
 
 
 def test_failed_plan_records_logs_and_resume_skip_continues(

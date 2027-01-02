@@ -575,9 +575,16 @@ def build_steps(
     steps: list[StepSpec] = []
     python = sys.executable
     update_repo = str(REPO_ROOT / "tools/update_pacman_repo.py")
+    publish_repo = str(REPO_ROOT / "tools/publish_pacman_repo.py")
 
     def sudo_argv(*args: str) -> tuple[str, ...]:
         return ("sudo", "-n", *args)
+
+    repo_name_args: list[str] = []
+    if publish_repo_name != LOCAL_REPO_NAME:
+        repo_name_args = ["--repo-name", publish_repo_name]
+        if allow_foreign_repo_name:
+            repo_name_args.append("--allow-foreign-repo-name")
 
     def update_repo_command(root: RepoPackageRoot) -> CommandSpec:
         argv = [
@@ -590,11 +597,35 @@ def build_steps(
             "--recursive",
             "--require-packagelist",
         ]
-        if publish_repo_name != LOCAL_REPO_NAME:
-            argv.extend(["--repo-name", publish_repo_name])
-            if allow_foreign_repo_name:
-                argv.append("--allow-foreign-repo-name")
+        argv.extend(repo_name_args)
         return CommandSpec(argv=tuple(argv))
+
+    def publish_repo_argv(*args: str) -> tuple[str, ...]:
+        return (
+            python,
+            publish_repo,
+            "--repo-dir",
+            str(repo_dir),
+            "--publish-root",
+            str(publish_root),
+            *repo_name_args,
+            *args,
+        )
+
+    def publish_step(index: int, root: RepoPackageRoot) -> StepSpec:
+        return StepSpec(
+            id=f"{index:04d}-publish-{root.root_name}",
+            label=f"publish {root.root_name}",
+            kind="publish",
+            root=root.root_name,
+            commands=(
+                update_repo_command(root),
+                CommandSpec(
+                    argv=publish_repo_argv("--sudo", *root.outputs),
+                    privileged=True,
+                ),
+            ),
+        )
 
     def install_command(outputs: list[str]) -> CommandSpec:
         return CommandSpec(
@@ -606,6 +637,21 @@ def build_steps(
                 *outputs,
             ),
             privileged=True,
+        )
+
+    if command in {"run", "publish", "deploy"}:
+        before_build: list[str] = []
+        if command == "run":
+            for root_name in build_roots:
+                before_build += ["--before-build", str(roots[root_name].package_dir)]
+        steps.append(
+            StepSpec(
+                id="0000-check-working-repo",
+                label="check working repo against published repo",
+                kind="check",
+                root=None,
+                commands=(CommandSpec(argv=publish_repo_argv(*before_build, "--check")),),
+            )
         )
 
     if command in {"run", "build"}:
@@ -641,31 +687,7 @@ def build_steps(
                 )
             )
             if command == "run":
-                steps.append(
-                    StepSpec(
-                        id=f"{index:04d}-publish-{root_name}",
-                        label=f"publish {root_name}",
-                        kind="publish",
-                        root=root_name,
-                        commands=(
-                            update_repo_command(root),
-                            CommandSpec(
-                                argv=sudo_argv("install", "-d", str(publish_root)),
-                                privileged=True,
-                            ),
-                            CommandSpec(
-                                argv=sudo_argv(
-                                    "rsync",
-                                    "-a",
-                                    "--delete",
-                                    f"{repo_dir}/",
-                                    f"{publish_root}/",
-                                ),
-                                privileged=True,
-                            ),
-                        ),
-                    )
-                )
+                steps.append(publish_step(index, root))
         if command == "run" and final_install_outputs:
             steps.append(
                 StepSpec(
@@ -682,37 +704,12 @@ def build_steps(
 
     if command in {"publish", "deploy"}:
         for index, root_name in enumerate(build_roots, start=1):
-            root = roots[root_name]
-            steps.append(
-                StepSpec(
-                    id=f"{index:04d}-publish-{root_name}",
-                    label=f"publish {root_name}",
-                    kind="publish",
-                    root=root_name,
-                    commands=(
-                        update_repo_command(root),
-                        CommandSpec(
-                            argv=sudo_argv("install", "-d", str(publish_root)),
-                            privileged=True,
-                        ),
-                        CommandSpec(
-                            argv=sudo_argv(
-                                "rsync",
-                                "-a",
-                                "--delete",
-                                f"{repo_dir}/",
-                                f"{publish_root}/",
-                            ),
-                            privileged=True,
-                        ),
-                    ),
-                )
-            )
+            steps.append(publish_step(index, roots[root_name]))
 
     if command in {"install", "deploy"}:
         steps.append(
             StepSpec(
-                id=f"{len(steps) + 1:04d}-install-selected",
+                id=f"{max(len(steps), 1):04d}-install-selected",
                 label=install_step_label(
                     "install selected outputs",
                     final_install_outputs,
@@ -1343,12 +1340,28 @@ def print_failure_summary(
     print(f"Remaining steps: {', '.join(remaining) if remaining else '(none)'}", file=sys.stderr)
 
 
+def plan_overwrites_published_repo(plan: dict[str, Any]) -> bool:
+    """Recognize plans saved when publishing was `rsync --delete` from the working repo."""
+    return any(
+        {"rsync", "--delete"} <= set(command["argv"])
+        for step in plan["steps"]
+        for command in step["commands"]
+    )
+
+
 def run_plan(
     plan_dir: Path,
     *,
     start_index: int = 0,
     skip_first: bool = False,
 ) -> int:
+    if plan_overwrites_published_repo(read_json(plan_dir / "plan.json")):
+        print(
+            f"{RED}{BOLD}Refusing to run an old plan:{RESET} {plan_dir.name} publishes by "
+            "replacing the published repo with the working repo. Start a new plan.",
+            file=sys.stderr,
+        )
+        return 1
     try:
         with PlanRunLock(plan_dir):
             return _run_plan_locked(

@@ -49,7 +49,7 @@ def merge_package_sets(
     return selected
 
 
-def expected_package_paths(package_dir: Path) -> list[Path]:
+def package_list(package_dir: Path) -> list[Path]:
     result = subprocess.run(
         ["makepkg", "--packagelist"],
         cwd=str(package_dir),
@@ -69,6 +69,11 @@ def expected_package_paths(package_dir: Path) -> list[Path]:
     ]
     if not paths:
         raise RuntimeError(f"PACKAGE_PACKAGELIST_EMPTY: {package_dir}")
+    return paths
+
+
+def expected_package_paths(package_dir: Path) -> list[Path]:
+    paths = package_list(package_dir)
     missing = [path for path in paths if not path.is_file()]
     if missing:
         raise RuntimeError(
