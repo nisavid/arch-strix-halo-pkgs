@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nisavid <nisavid@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:00:00 -0500
+Subject: [PATCH] drop the /usr/local library search path
+
+The Python extension embeds /usr/local/lib64 and /usr/local/lib as library
+search paths on Linux, and the loader tries them before the system path. This
+package installs libctranslate2 in /usr/lib, so a stray copy under /usr/local
+must not take its place.
+---
+ python/setup.py | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/python/setup.py b/python/setup.py
+index 2f660646..ac5fa6cf 100644
+--- a/python/setup.py
++++ b/python/setup.py
+@@ -68,7 +68,6 @@ elif sys.platform == "linux":
+     ldflags.append("-Wl,--strip-debug")
+     for path in library_rpaths:
+         ldflags.append("-Wl,-rpath,%s" % path)
+-    ldflags.append("-Wl,-rpath,/usr/local/lib64:/usr/local/lib")
+ 
+ ctranslate2_module = Extension(
+     "ctranslate2._ext",

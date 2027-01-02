@@ -3807,19 +3807,18 @@ check_id = "release"
 previous_recorded = "4.7.2"
 latest = "4.8.2"
 discovery_status = "stable_update_available"
-disposition = "tracked"
-disposition_reason = "Tracked from the 2026-09-22 freshness sweep (#136), which is also the #105 freeze sweep. #105 selects C's version line (docs/wayfinder/research/c-line-selection-2026-09-22.md). CTranslate2 4.8.2 is a C member through the security exception to the freeze. #120 owns the CTranslate2 refresh, which does not block C's required serving path."
+disposition = "rejected"
+disposition_reason = "Superseded on 2027-01-01, before package adoption, by ctranslate2-4.9.5-release under #120."
 salient_changes = [
   "CTranslate2 4.8.2 is the newest stable release after the local 4.7.2 lane and the previously tracked 4.8.1",
   "The AUR baseline and the ROCm fork scout cursor are unchanged",
 ]
 patch_carry_overlap = true
-package_source_update_needed = true
-host_validation_needed = true
-next_gate_kind = "github_issue"
-next_gate_issue = 120
-next_gate_label = "CTranslate2 4.8.2 security-exception refresh"
-last_reviewed = "2026-09-22"
+package_source_update_needed = false
+host_validation_needed = false
+next_gate_kind = "none"
+next_gate_label = "Superseded by ctranslate2-4.9.5-release"
+last_reviewed = "2027-01-01"
 
 [candidates."stable-diffusion-cpp-c92d73c"]
 family = "stable_diffusion_cpp"
@@ -5392,17 +5391,16 @@ check_id = "release"
 previous_recorded = "4.7.2"
 latest = "4.8.3"
 discovery_status = "stable_update_available"
-disposition = "tracked"
-disposition_reason = "The October 13 metadata sweep observes stable release 4.8.3. Issue #147 owns post-closeout source assessment and disposition. C's selected 4.8.2 security-exception refresh and issue #120 remain unchanged. Release contents, security applicability, patch carry, and build-breakage exceptions remain unassessed."
+disposition = "rejected"
+disposition_reason = "Superseded on 2027-01-01, before source assessment, by ctranslate2-4.9.5-release under #120."
 salient_changes = [
   "The stable release reports 4.8.3 after recorded 4.7.2 and the selected 4.8.2 refresh",
   "The AUR baseline remains 4.7.1-1 and the ROCm fork scout remains d8536d34e6e606c793b926c6ab773425d11c6b58",
   "The selected C security-exception refresh remains unchanged",
 ]
-next_gate_kind = "github_issue"
-next_gate_issue = 147
-next_gate_label = "Post-closeout CTranslate2 4.8.3 source assessment and disposition"
-last_reviewed = "2026-10-13"
+next_gate_kind = "none"
+next_gate_label = "Superseded by ctranslate2-4.9.5-release"
+last_reviewed = "2027-01-01"
 
 [candidates."stable-diffusion-cpp-1d0a58a"]
 family = "stable_diffusion_cpp"
@@ -5436,16 +5434,41 @@ covered_checks = [{ source_kind = "aur", check_id = "aur", latest = "4.8.3-1" }]
 previous_recorded = "4.7.2 / 4.7.1-1"
 latest = "4.8.3"
 discovery_status = "stable_update_available"
-disposition = "tracked"
-disposition_reason = "The October 15 metadata sweep observes the already tracked release 4.8.3 with a newly changed independent AUR baseline 4.8.3-1. Issue #147 owns post-closeout source and baseline assessment. The selected 4.8.2 refresh and issue #120 remain unchanged; the October 13 observation is retained. This is not release-content, security, compatibility, patch, or runtime assessment."
+disposition = "rejected"
+disposition_reason = "Superseded on 2027-01-01, before source and baseline assessment, by ctranslate2-4.9.5-release under #120."
 salient_changes = [
   "Release 4.8.3 is unchanged; AUR now reports 4.8.3-1 after recorded 4.7.1-1",
   "The ROCm fork scout remains d8536d34e6e606c793b926c6ab773425d11c6b58",
 ]
+next_gate_kind = "none"
+next_gate_label = "Superseded by ctranslate2-4.9.5-release"
+last_reviewed = "2027-01-01"
+
+[candidates."ctranslate2-4.9.5-release"]
+family = "ctranslate2"
+packages = ["ctranslate2-gfx1151"]
+source_kind = "github_release"
+check_id = "release"
+covered_checks = [{ source_kind = "aur", check_id = "aur", latest = "4.9.5-1" }]
+previous_recorded = "4.7.2 / 4.7.1-1"
+latest = "4.9.5"
+discovery_status = "stable_update_available"
+disposition = "tracked"
+disposition_reason = "The maintainer approved this refresh on 2026-12-24 (#120). Both 4.9.5-1 packages are built, installed, and published to the local repository. docs/maintainers/current-state.md has the results, the one accepted exception, and what is untested. 4.9.5 supersedes the earlier 4.8.x candidates. Generation C takes 4.9.5 from this recipe at its next build, in place of the selected 4.8.2."
+salient_changes = [
+  "CVE-2026-102566 (GHSA-7xqx-34h9-2w97, high) and CVE-2026-102567 (GHSA-wjw8-fx44-f93w, medium) are fixed upstream since 4.8.1. Both fixes are present in the 4.9.5 source",
+  "4.8.2, 4.8.4, 4.9.1, and 4.9.5 add further bounds and size checks. Since 4.9.5, beam search with random sampling needs sampling_topk to be 0, 1, or at least twice the beam size, and forward_batch rejects a batch whose sequences are all empty",
+  "4.9.4 makes a new Whisper timestamp path the default on CPU and HIP. CT2_USE_FUSED_TIMESTAMP_RULES=0 selects the old path and is not shipped as a default",
+  "The third_party/thrust submodule now points at NVIDIA/cccl, and upstream's pybind11 pin moved from 2.11.1 to 2.13.6",
+  "The package carries three patches: the pybind11 requirement, the removed /usr/local library search path, and upstream commit 483e6311 (#2301) unchanged, which checks model files more strictly",
+]
+patch_carry_overlap = true
+package_source_update_needed = false
+host_validation_needed = true
 next_gate_kind = "github_issue"
-next_gate_issue = 147
-next_gate_label = "Post-closeout CTranslate2 4.8.3 and AUR 4.8.3-1 assessment"
-last_reviewed = "2026-10-15"
+next_gate_issue = 117
+next_gate_label = "Open WebUI speech-to-text check on 4.9.5 after generation C is active"
+last_reviewed = "2027-01-02"
 
 [candidates."lemonade-fork-3df36c4-upstream-2026.42.1"]
 family = "lemonade"

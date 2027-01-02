@@ -1,0 +1,502 @@
+From 483e6311e184aae16a5fb35ea964ea898390959b Mon Sep 17 00:00:00 2001
+From: Zackary Loevseth <307867630+ZackaryLoevseth@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:59:05 -0800
+Subject: [PATCH] Check the alignment, rotary and token values read from a
+ model (#2301)
+
+A wrong alignment layer or head, number of attention heads, rotary dimension
+or Whisper token ID was used as an index or a size and could end the process.
+These values now raise std::invalid_argument, like the checks in
+OpenNMT/CTranslate2#2288.
+---
+ python/tests/test_whisper_timestamp_rules.py |  48 ++++++++
+ src/layers/attention_layer.cc                |  23 +++-
+ src/layers/gated_delta_net_attention.cc      |   2 +-
+ src/layers/transformer.cc                    |  24 +++-
+ src/models/whisper.cc                        |  21 ++++
+ src/ops/rotary.cc                            |   6 +
+ src/ops/transpose.cc                         |   4 +-
+ tests/layers_test.cc                         |  22 ++++
+ tests/model_test.cc                          | 122 +++++++++++++++++++
+ tests/ops_test.cc                            |  19 +++
+ 10 files changed, 283 insertions(+), 8 deletions(-)
+
+diff --git a/python/tests/test_whisper_timestamp_rules.py b/python/tests/test_whisper_timestamp_rules.py
+index 8129de6913..844f93bbfd 100644
+--- a/python/tests/test_whisper_timestamp_rules.py
++++ b/python/tests/test_whisper_timestamp_rules.py
+@@ -1,6 +1,8 @@
+ """Download-free Whisper timestamp-rule integration checks."""
+ 
+ import copy
++import json
++import shutil
+ 
+ import numpy as np
+ import pytest
+@@ -137,3 +139,49 @@ def test_whisper_timestamp_rules_batch_and_beams(
+                 # <|notimestamps|> disables this processor. The synthetic head
+                 # deliberately keeps preferring 43, without timestamp pairing.
+                 assert ids == [43] * len(ids)
++
++
++@pytest.mark.parametrize("fused_timestamp_rules", ["1", "0"])
++def test_whisper_token_ids_outside_output_layer(
++    timestamp_whisper, tmp_path, fused_timestamp_rules, monkeypatch
++):
++    """The token IDs come from the vocabulary and the configuration, not the weights."""
++    monkeypatch.setenv("CT2_USE_FUSED_TIMESTAMP_RULES", fused_timestamp_rules)
++    path = tmp_path / "model"
++    shutil.copytree(timestamp_whisper, path)
++    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
++    tokens = json.loads((path / "vocabulary.json").read_text(encoding="utf-8"))
++    tokens[0] = ""  # Marks a multilingual model.
++    features = ctranslate2.StorageView.from_array(np.zeros((1, 4, 16), np.float32))
++
++    def load(tokens=tokens, lang_ids=(34, 35)):
++        config.update(alignment_heads=[[0, 0]], lang_ids=lang_ids)
++        (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
++        (path / "vocabulary.json").write_text(json.dumps(tokens), encoding="utf-8")
++        return ctranslate2.models.Whisper(str(path), device="cpu")
++
++    def move_to_end(token):
++        return ["moved" if t == token else t for t in tokens] + [token]
++
++    model = load()
++    assert len(model.detect_language(features)[0]) == 2
++    assert len(model.align(features, [33], [[4, 5]], 16)[0].text_token_probs) == 2
++    assert model.generate(features, [[33]], max_length=8, return_no_speech_prob=True)
++
++    error = "outside of the output layer"
++    for lang_ids in ((34, 64), (34, -1)):
++        with pytest.raises(ValueError, match=error):
++            load(lang_ids=lang_ids).detect_language(features)
++    with pytest.raises(ValueError, match=error):
++        load(move_to_end("<|endoftext|>")).align(features, [33], [[4, 5]], 16)
++    with pytest.raises(ValueError, match=error):
++        load(move_to_end("<|nospeech|>")).generate(
++            features, [[33, 39]], max_length=8, return_no_speech_prob=True
++        )
++
++    model = load(tokens + ["<|0.48|>"])
++    for prompt in ([33], [33, 4]):
++        with pytest.raises(ValueError, match=error):
++            model.generate(features, [prompt], max_length=8)
++    # The additional token is not used without timestamps.
++    assert model.generate(features, [[33, 39]], max_length=8)
+diff --git a/src/layers/attention_layer.cc b/src/layers/attention_layer.cc
+index d1f3b6e377..4dbe1ae252 100644
+--- a/src/layers/attention_layer.cc
++++ b/src/layers/attention_layer.cc
+@@ -51,6 +51,13 @@ namespace ctranslate2 {
+       return alibi;
+     }
+ 
++    static dim_t check_num_heads(const dim_t num_heads) {
++      if (num_heads <= 0)
++        throw std::invalid_argument("Invalid number of attention heads "
++                                    + std::to_string(num_heads));
++      return num_heads;
++    }
++
+     static std::vector<Dense> make_linear_layers(const models::Model& model,
+                                                  const std::string& scope,
+                                                  bool self_attention) {
+@@ -83,6 +90,9 @@ namespace ctranslate2 {
+                                                                         "/rotary_scaling_long_factor");
+       const auto rotary_short_factor = model.get_variable_if_exists(scope +
+                                                                    "/rotary_scaling_short_factor");
++      if (scaling_type == RotaryScalingType::Su && (!rotary_long_factor || !rotary_short_factor))
++        throw std::invalid_argument("The rotary scaling factors are missing in " + scope);
++
+       const auto original_max_position_embeddings   = model.get_attribute_with_default<int32_t>(
+         scope + "/original_max_position_embeddings", 0);
+ 
+@@ -120,7 +130,8 @@ namespace ctranslate2 {
+                                            Alibi* alibi,
+                                            bool is_flash_attn)
+       : _tensor_parallel(model.tensor_parallel())
+-      , _num_heads(_tensor_parallel ? SAFE_DIVIDE(num_heads, ScopedMPISetter::getNRanks()) : num_heads)
++      , _num_heads(check_num_heads(
++                     _tensor_parallel ? SAFE_DIVIDE(num_heads, ScopedMPISetter::getNRanks()) : num_heads))
+       , _self_attention(self_attention)
+       , _is_decoder(is_decoder)
+       , _linear(make_linear_layers(model, scope, self_attention))
+@@ -134,11 +145,11 @@ namespace ctranslate2 {
+                          scope + "/queries_scale",
+                          1.f / std::sqrt(static_cast<float>(_d_head))))
+       , _multi_query(model.get_flag_with_default(scope + "/multi_query", false))
+-      , _num_heads_kv(_multi_query
++      , _num_heads_kv(check_num_heads(_multi_query
+                       ? 1
+                       : (_tensor_parallel ? model.get_attribute_with_default<int32_t>(scope + "/num_heads_kv",
+                                             _num_heads * ScopedMPISetter::getNRanks()) / ScopedMPISetter::getNRanks()
+-                      : model.get_attribute_with_default<int32_t>(scope + "/num_heads_kv", _num_heads)))
++                      : model.get_attribute_with_default<int32_t>(scope + "/num_heads_kv", _num_heads))))
+       , _sliding_window(model.get_attribute_with_default<int32_t>(scope + "/sliding_window", 0))
+     {
+     }
+@@ -219,8 +230,12 @@ namespace ctranslate2 {
+       const dim_t max_time = _transpose ? x.dim(-2) : x.dim(-3);
+       const dim_t dim = _dim == 0 ? x.dim(-1) : _dim;
+ 
++      if (dim > x.dim(-1) || dim % 2 != 0)
++        throw std::invalid_argument("Invalid rotary dimension " + std::to_string(dim)
++                                    + ": it should be even and at most " + std::to_string(x.dim(-1)));
++
+       if (!_sin || _sin.device() != device || _sin.device_index() != x.device_index()
+-          || _sin.dtype() != dtype || offset + max_time > _sin.dim(0)) {
++          || _sin.dtype() != dtype || offset + max_time > _sin.dim(0) || _sin.dim(1) != dim) {
+         _sin_half.reset();
+         _cos_half.reset();
+         const dim_t cur_num_positions = _sin ? _sin.dim(0) : 0;
+diff --git a/src/layers/gated_delta_net_attention.cc b/src/layers/gated_delta_net_attention.cc
+index b1a2a3530d..c3a57ba5d6 100644
+--- a/src/layers/gated_delta_net_attention.cc
++++ b/src/layers/gated_delta_net_attention.cc
+@@ -38,7 +38,7 @@ namespace ctranslate2 {
+       , _dt_bias(float_param(model, scope + "/dt_bias"))
+       , _norm_gamma(float_param(model, scope + "/norm/gamma"))
+       , _l2_gamma(Shape{_key_dim}, 1.f / std::sqrt(static_cast<float>(_key_dim)), model.device()) {
+-      if (_value_heads % _key_heads != 0
++      if (_key_heads <= 0 || _key_dim <= 0 || _value_heads % _key_heads != 0
+           || _in_proj.output_size() != _conv_channels + _value_heads * _value_dim + 2 * _value_heads
+           || _conv_kernel.dim(0) != _conv_channels || _norm_gamma.size() != _value_dim
+           || _dt_bias.size() != _value_heads || _neg_exp_a_log.size() != _value_heads)
+diff --git a/src/layers/transformer.cc b/src/layers/transformer.cc
+index f4ad8d7ef5..8d8917518c 100644
+--- a/src/layers/transformer.cc
++++ b/src/layers/transformer.cc
+@@ -638,9 +638,23 @@ namespace ctranslate2 {
+       return !_with_encoder_attention || !starts_with(name, "memory");
+     }
+ 
++    // The layer and head numbers come from the model files.
++    static void check_alignment_layer(const dim_t layer, const dim_t num_layers) {
++      if (layer < 0 || layer >= num_layers)
++        throw std::invalid_argument("Invalid alignment layer " + std::to_string(layer)
++                                    + ": the decoder has " + std::to_string(num_layers)
++                                    + " layers");
++    }
++
+     void TransformerDecoder::set_alignment_heads(const dim_t layer,
+                                                  const dim_t num_heads_to_average) {
+-      std::vector<dim_t> range(num_heads_to_average);
++      check_alignment_layer(layer, _layers.size());
++      if (num_heads_to_average < 0)
++        throw std::invalid_argument("Invalid number of alignment heads "
++                                    + std::to_string(num_heads_to_average));
++
++      // A model can be trained with a larger value: average all the heads in this case.
++      std::vector<dim_t> range(std::min(num_heads_to_average, _num_heads));
+       std::iota(range.begin(), range.end(), dim_t(0));
+ 
+       _alignment_heads.clear();
+@@ -653,8 +667,14 @@ namespace ctranslate2 {
+     void TransformerDecoder::set_alignment_heads(const std::vector<std::pair<dim_t, dim_t>>& alignment_heads) {
+       _alignment_heads.clear();
+       _alignment_heads.resize(_layers.size());
+-      for (const auto& [layer, head] : alignment_heads)
++      for (const auto& [layer, head] : alignment_heads) {
++        check_alignment_layer(layer, _layers.size());
++        if (head < 0 || head >= _num_heads)
++          throw std::invalid_argument("Invalid alignment head " + std::to_string(head)
++                                      + ": the decoder has " + std::to_string(_num_heads)
++                                      + " attention heads");
+         _alignment_heads[layer].push_back(head);
++      }
+ 
+       _average_alignment_heads = false;
+     }
+diff --git a/src/models/whisper.cc b/src/models/whisper.cc
+index bc63d2837b..cd92e6936d 100644
+--- a/src/models/whisper.cc
++++ b/src/models/whisper.cc
+@@ -144,6 +144,15 @@ namespace ctranslate2 {
+       return no_speech_probs.to_vector<float>();
+     }
+ 
++    // The vocabulary and the configuration are not in the same file as the weights, so their
++    // token IDs should be checked before they are used as indices.
++    static void check_token_id(const dim_t id, const dim_t vocabulary_size) {
++      if (id < 0 || id >= vocabulary_size)
++        throw std::invalid_argument("Token ID " + std::to_string(id)
++                                    + " is outside of the output layer (size "
++                                    + std::to_string(vocabulary_size) + ")");
++    }
++
+     static size_t get_sot_index(const std::vector<size_t>& prompt, const size_t sot_id) {
+       const auto sot_it = std::find(prompt.begin(), prompt.end(), sot_id);
+       if (sot_it == prompt.end())
+@@ -257,6 +266,10 @@ namespace ctranslate2 {
+ 
+       _decoder->update_output_layer(_model->preferred_size_multiple());
+ 
++      const dim_t output_size = _decoder->output_size();
++      if (options.return_no_speech_prob)
++        check_token_id(_no_speech_id, output_size);
++
+       const bool sot_is_start_token = (sot_index == prompt_length - 1);
+       std::vector<std::vector<size_t>> start_tokens;
+       std::vector<float> no_speech_probs;
+@@ -336,6 +349,7 @@ namespace ctranslate2 {
+       if (prompts[0][prompt_length - 1] != _no_timestamps_id) {
+         const size_t timestamp_begin_id = _no_timestamps_id + 1;
+         const size_t timestamp_end_id = vocabulary.size() - 1;
++        check_token_id(timestamp_end_id, output_size);
+         const size_t max_initial_timestamp_id = (
+           timestamp_begin_id + std::min(options.max_initial_timestamp_index,
+                                         timestamp_end_id - timestamp_begin_id));
+@@ -487,6 +501,9 @@ namespace ctranslate2 {
+         std::vector<size_t> output_sequence(input_sequence.begin() + 1, input_sequence.end());
+         output_sequence.push_back(0);
+ 
++        for (const size_t id : output_sequence)
++          check_token_id(id, _decoder->output_size());
++
+         input_tokens.emplace_back(std::move(input_sequence));
+         output_tokens.emplace_back(std::move(output_sequence));
+       }
+@@ -627,6 +644,10 @@ namespace ctranslate2 {
+       for (const auto& id : _model->config["lang_ids"])
+         lang_ids.push_back(id);
+ 
++      check_token_id(sot, _decoder->output_size());
++      for (const int32_t id : lang_ids)
++        check_token_id(id, _decoder->output_size());
++
+       const dim_t batch_size = features.dim(0);
+       const dim_t num_langs = lang_ids.size();
+ 
+diff --git a/src/ops/rotary.cc b/src/ops/rotary.cc
+index 0f3de2d105..7be4bae35b 100644
+--- a/src/ops/rotary.cc
++++ b/src/ops/rotary.cc
+@@ -19,6 +19,12 @@ namespace ctranslate2 {
+                             bool is_transposed) const {
+       PROFILE("Rotary");
+ 
++      const dim_t depth = input.dim(-1);
++      const dim_t ndims = _ndims == 0 ? depth : _ndims;
++      if (ndims < 0 || ndims > depth || ndims % 2 != 0)
++        throw std::invalid_argument("Rotary: cannot rotate " + std::to_string(ndims)
++                                    + " dimensions of an input of depth " + std::to_string(depth));
++
+       output.resize_as(input);
+ 
+       DEVICE_AND_FLOAT_DISPATCH("Rotary", input.device(), input.dtype(),
+diff --git a/src/ops/transpose.cc b/src/ops/transpose.cc
+index 48bc031ab9..169520c884 100644
+--- a/src/ops/transpose.cc
++++ b/src/ops/transpose.cc
+@@ -24,7 +24,9 @@ namespace ctranslate2 {
+           perm[i] = x.rank() - i - 1;
+         identity = false;
+       } else {
+-        assert(_perm.size() == x.rank());
++        if (dim_t(_perm.size()) != x.rank())
++          throw std::invalid_argument("Transpose: the permutation should have "
++                                      + std::to_string(x.rank()) + " dimensions");
+         perm = _perm;
+         for (dim_t i = 0; i < x.rank(); ++i) {
+           if (perm[i] != i) {
+diff --git a/tests/layers_test.cc b/tests/layers_test.cc
+index 9a66ea5f9b..13f3a4deef 100644
+--- a/tests/layers_test.cc
++++ b/tests/layers_test.cc
+@@ -193,6 +193,28 @@ TEST_P(LayerDeviceFPTest, RotaryEmbedding) {
+   }
+ }
+ 
++TEST(LayerTest, RotaryEmbeddingOfWrongSize) {
++  StorageView x({1, 1, 2, 4}, 1.f);
++  for (const bool interleave : {true, false}) {
++    for (const dim_t dim : {0, 2, 4})
++      EXPECT_NO_THROW(layers::RotaryEmbeddings(dim, interleave).apply(x)) << dim;
++    for (const dim_t dim : {1, 3, 6, 1 << 30})
++      EXPECT_THROW(layers::RotaryEmbeddings(dim, interleave).apply(x), std::invalid_argument) << dim;
++  }
++}
++
++TEST(LayerTest, RotaryEmbeddingOfAnotherDepth) {
++  // The queries and the keys share the tables.
++  StorageView queries({1, 1, 2, 4}, 1.f);
++  StorageView keys({1, 1, 2, 8}, 1.f);
++  StorageView expected(keys);
++  layers::RotaryEmbeddings rotary_embeddings;
++  rotary_embeddings.apply(queries);
++  rotary_embeddings.apply(keys);
++  layers::RotaryEmbeddings().apply(expected);
++  expect_storage_eq(keys, expected);
++}
++
+ TEST_P(LayerDeviceFPTest, RotaryEmbeddingAttentionScaling) {
+   const Device device = GetParam().device;
+   const DataType dtype = GetParam().dtype;
+diff --git a/tests/model_test.cc b/tests/model_test.cc
+index a61101b1ae..46e2168d94 100644
+--- a/tests/model_test.cc
++++ b/tests/model_test.cc
+@@ -1,3 +1,8 @@
++#include <cstring>
++#include <fstream>
++#include <iterator>
++
++#include <ctranslate2/layers/transformer.h>
+ #include <ctranslate2/models/sequence_to_sequence.h>
+ #include <ctranslate2/models/model_reader.h>
+ #include <ctranslate2/models/language_model.h>
+@@ -91,6 +96,123 @@ TEST(ModelTest, RejectsSerializedVariableZeroDimension) {
+   }
+ }
+ 
++// Returns the default test model with additional attributes in its model.bin.
++static models::ModelMemoryReader
++model_with_attributes(const std::vector<std::pair<std::string, int16_t>>& attributes) {
++  models::ModelMemoryReader reader("test_model");
++  for (const std::string filename : {"model.bin", "source_vocabulary.txt", "target_vocabulary.txt"}) {
++    std::ifstream file(default_model_dir() + "/" + filename, std::ios_base::binary);
++    std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
++
++    if (filename == "model.bin") {
++      // The variables start after the binary version, the name of the specification,
++      // its revision, and the number of variables.
++      uint16_t spec_length = 0;
++      std::memcpy(&spec_length, content.data() + 4, sizeof (spec_length));
++      const size_t count_offset = 4 + 2 + spec_length + 4;
++      uint32_t count = 0;
++      std::memcpy(&count, content.data() + count_offset, sizeof (count));
++      count += attributes.size();
++      std::memcpy(&content[count_offset], &count, sizeof (count));
++
++      for (const auto& [name, value] : attributes) {
++        const uint16_t name_length = name.size() + 1;
++        const uint32_t num_items = 1;
++        std::string variable(reinterpret_cast<const char*>(&name_length), sizeof (name_length));
++        variable.append(name.c_str(), name_length);
++        variable.push_back(0);  // Rank.
++        variable.push_back(sizeof (value));
++        variable.append(reinterpret_cast<const char*>(&num_items), sizeof (num_items));
++        variable.append(reinterpret_cast<const char*>(&value), sizeof (value));
++        content.insert(count_offset + sizeof (count), variable);
++      }
++    }
++
++    reader.register_file(filename, content);
++  }
++  return reader;
++}
++
++TEST(ModelTest, RejectsInvalidAlignmentAttributes) {
++  const auto num_layers = [] {
++    const auto model = models::Model::load(default_model_dir());
++    int16_t n = 0;
++    while (model->layer_exists("decoder/layer_" + std::to_string(n)))
++      ++n;
++    return n;
++  }();
++
++  const auto load = [](const std::string& name, int16_t value) {
++    auto reader = model_with_attributes({{name, value}});
++    models::Model::load(reader)->as_sequence_to_sequence();
++  };
++
++  for (const int layer : {0, num_layers - 1, -1, -num_layers})
++    EXPECT_NO_THROW(load("decoder/alignment_layer", layer)) << layer;
++  for (const int layer : {int(num_layers), num_layers + 1, 1000, 32767, -num_layers - 1, -32768})
++    EXPECT_THROW(load("decoder/alignment_layer", layer), std::invalid_argument) << layer;
++
++  for (const int heads : {0, 1, 8, 9, 32767})
++    EXPECT_NO_THROW(load("decoder/alignment_heads", heads)) << heads;
++  for (const int heads : {-1, -32768})
++    EXPECT_THROW(load("decoder/alignment_heads", heads), std::invalid_argument) << heads;
++}
++
++TEST(ModelTest, AlignmentHeadsLargerThanTheDecoder) {
++  const auto get_attention = [](int16_t heads) {
++    auto reader = model_with_attributes({{"decoder/alignment_heads", heads}});
++    const auto model = models::Model::load(reader)->as_sequence_to_sequence();
++    TranslationOptions options;
++    options.return_attention = true;
++    return model->translate({{"آ", "ت", "ز", "م", "و", "ن"}}, {}, options).at(0).attention;
++  };
++
++  EXPECT_EQ(get_attention(9), get_attention(8));
++}
++
++TEST(ModelTest, RejectsInvalidNumberOfHeads) {
++  for (const std::string name : {"encoder/num_heads",
++                                 "decoder/num_heads",
++                                 "decoder/layer_0/self_attention/num_heads_kv"}) {
++    const auto load = [&name](int16_t value) {
++      auto reader = model_with_attributes({{name, value}});
++      models::Model::load(reader)->as_sequence_to_sequence();
++    };
++
++    for (const int heads : {1, 4, 8})
++      EXPECT_NO_THROW(load(heads)) << name << ' ' << heads;
++    for (const int heads : {0, -1})
++      EXPECT_THROW(load(heads), std::invalid_argument) << name << ' ' << heads;
++  }
++}
++
++TEST(ModelTest, RejectsMissingRotaryScalingFactors) {
++  const auto load = [](layers::RotaryScalingType scaling_type) {
++    const std::string scope = "decoder/layer_0/self_attention";
++    auto reader = model_with_attributes({{scope + "/rotary_dim", 0},
++                                         {scope + "/rotary_scaling_type", int16_t(scaling_type)}});
++    models::Model::load(reader)->as_sequence_to_sequence();
++  };
++
++  EXPECT_NO_THROW(load(layers::RotaryScalingType::Linear));
++  EXPECT_THROW(load(layers::RotaryScalingType::Su), std::invalid_argument);
++}
++
++TEST(ModelTest, RejectsInvalidAlignmentHeads) {
++  auto model = models::Model::load(default_model_dir())->as_sequence_to_sequence();
++  auto& encoder_decoder = dynamic_cast<models::EncoderDecoderReplica&>(*model);
++  auto& decoder = dynamic_cast<layers::TransformerDecoder&>(encoder_decoder.decoder());
++  const dim_t num_layers = decoder.initial_state().size() / 4;
++  const dim_t num_heads = 8;
++
++  using Heads = std::vector<std::pair<dim_t, dim_t>>;
++  EXPECT_NO_THROW(decoder.set_alignment_heads(Heads{{0, 0}, {num_layers - 1, num_heads - 1}}));
++  for (const auto& [layer, head] : Heads{{num_layers, 0}, {-1, 0}, {1000000, 0},
++                                         {0, num_heads}, {0, -1}, {0, 1000000}})
++    EXPECT_THROW(decoder.set_alignment_heads(Heads{{0, 0}, {layer, head}}), std::invalid_argument)
++      << layer << ' ' << head;
++}
++
+ TEST(ModelTest, UpdateDecoderOutputLayer) {
+   auto model = models::Model::load(default_model_dir())->as_sequence_to_sequence();
+   auto& decoder = dynamic_cast<models::EncoderDecoderReplica&>(*model).decoder();
+diff --git a/tests/ops_test.cc b/tests/ops_test.cc
+index 7c6b1e1e80..66079db120 100644
+--- a/tests/ops_test.cc
++++ b/tests/ops_test.cc
+@@ -222,6 +222,25 @@ TEST(OpDeviceTest, SplitInvalidNumOutputs) {
+   ASSERT_RAISES(ops::Split(0)(x, a, b, c), std::invalid_argument);
+ }
+ 
++TEST(OpTest, RotaryOfWrongSize) {
++  const StorageView input({1, 1, 2, 4}, 1.f);
++  StorageView output;
++  for (const dim_t ndims : {0, 2, 4}) {
++    const StorageView table({2, ndims == 0 ? 4 : ndims}, 1.f);
++    EXPECT_NO_THROW(ops::Rotary(ndims, false)(input, table, table, output));
++  }
++  for (const dim_t ndims : {3, 6, 100, -2}) {
++    const StorageView table({2, 100}, 1.f);
++    EXPECT_THROW(ops::Rotary(ndims, false)(input, table, table, output), std::invalid_argument);
++  }
++}
++
++TEST(OpTest, TransposeOfWrongRank) {
++  const StorageView input({2, 3}, 1.f);
++  StorageView output;
++  EXPECT_THROW(ops::Transpose({2, 0, 1})(input, output), std::invalid_argument);
++}
++
+ TEST(OpDeviceTest, GatherInPlaceStrictlyIncreasing) {
+   StorageView data({4, 2}, std::vector<float>{1, 1, 2, 2, 3, 3, 4, 4});
+   void* data_ptr = data.buffer();

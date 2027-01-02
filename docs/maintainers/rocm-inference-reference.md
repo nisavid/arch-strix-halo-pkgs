@@ -70,8 +70,9 @@ Status labels:
 
 - `ctranslate2-gfx1151` and `python-ctranslate2-gfx1151` are the local
   ROCm/HIP CTranslate2 closure for Open WebUI's `faster-whisper` STT path. The
-  package uses OpenNMT 4.7.2 with `WITH_HIP=ON`, not the CPU-only AUR build
-  shape and not the ROCm fork as the primary source lane.
+  package source is OpenNMT 4.9.5 with `WITH_HIP=ON`, not the CPU-only AUR build
+  shape and not the ROCm fork as the primary source lane. The validated row
+  above is for 4.7.2.
 - `migraphx-gfx1151` is the local TheRock split for MIGraphX. Do not add a
   duplicate MIGraphX package. The split policy maps real MIGraphX binaries,
   shared libraries, private headers, and Python `migraphx*` modules to this

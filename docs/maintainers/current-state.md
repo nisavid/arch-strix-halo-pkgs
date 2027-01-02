@@ -4,6 +4,85 @@ The package, deployment, and live-validation narrative below remains a
 2026-06-15 snapshot. Dated records come first, newest first; older
 reconciliations remain as dated history.
 
+## 2027-01-02 CTranslate2 4.9.5 Installed and Published
+
+The maintainer approved refreshing CTranslate2 for its security fixes
+([#120](https://github.com/nisavid/arch-strix-halo-pkgs/issues/120)). The
+source of `ctranslate2-gfx1151` and `python-ctranslate2-gfx1151` moves from
+4.7.2 to upstream tag `v4.9.5`, and both 4.9.5-1 packages are installed.
+
+Two published advisories cover releases before 4.8.1: CVE-2026-102566
+(GHSA-7xqx-34h9-2w97, high) and CVE-2026-102567 (GHSA-wjw8-fx44-f93w, medium).
+Both fixes are present in the 4.9.5 source. The package also includes upstream
+commit `483e6311` (#2301), which checks model files more strictly.
+
+States recorded separately:
+
+- **Source updated:** 4.7.2 to 4.9.5, with three source patches. They relax the
+  pybind11 requirement, drop `/usr/local` from the Python extension's library
+  search path, and add upstream commit `483e6311` unchanged.
+- **Built:** yes, on 2027-01-02 UTC. Both 4.9.5-1 packages built with HIP
+  enabled for `gfx1151`.
+- **Tested before installation:** yes, from the unpacked packages. The Python
+  module imported, reported 4.9.5, and listed one GPU. `faster-whisper`
+  transcribed a short clip with the right words on the CPU and the GPU.
+- **Installed:** yes, on 2027-01-02 UTC, in place of 4.7.2-1.
+- **Published:** yes, after installation on the same day, to the local
+  `strix-halo-gfx1151` repository.
+- **Installed-smoked:** yes. The installed Python module imports, reports 4.9.5,
+  lists one GPU, and transcribed the clip below with the right words.
+- **Live-scenario validated:** no. The Open WebUI speech-to-text path has not
+  been rerun with the 4.9.5 packages. #120 leaves that check to generation C's
+  acceptance.
+
+**Transcription check with the installed packages.** `faster-whisper` loaded
+`faster-whisper-base` and transcribed one 11-second English clip with word
+timestamps: on the GPU with `float16` and with `int8_float16`, and on the CPU
+with `float32`. For the GPU runs the language was set to English, not detected.
+
+- **`float16` on the GPU, `float32` on the CPU:** all 22 words, their times, and
+  both segments are the same.
+- **`int8_float16` on the GPU, `int8_float32` on the CPU:** the CPU transcript
+  was made before installation, from the unpacked packages, whose libraries are
+  identical to the installed ones. The words and punctuation are the same. The
+  GPU result has two segments and the CPU result has one, and the times of four
+  words differ, by at most 0.22 seconds. The two compute types are not the same,
+  and the cause of the difference is not known.
+
+#120 asks for a GPU transcript whose text and timestamps match a CPU run of the
+same clip. The `float16` result meets that.
+
+4.9.4 made a new Whisper timestamp path the default, and these runs used it.
+
+**Upstream's tests** ran before installation with the GPU hidden. The Python
+tests used the unpacked packages. The C++ tests ran from the build folder,
+against the library built there.
+
+- **C++:** 440 passed, none failed, and 291 were skipped, most because they
+  need a GPU.
+- **Python:** 411 passed, 2 failed, and 323 were skipped, most because they
+  need a GPU or an Apple Metal device. Another 100 tests and one whole test
+  file were left out. Most of those need models or Python packages that are not
+  available here.
+
+The two failures:
+
+- `test_omnivoice_iterative_generation[mha-4-2-0-cpu]` failed. One of 12 tokens
+  differs from PyTorch's, because two candidates are so close that rounding
+  decides between them. Upstream marks OmniVoice as experimental. This is the
+  one accepted exception.
+- `test_logging` failed only because the Python package `wurlitzer`, which the
+  test needs, is not installed here. The package does not need it.
+
+Not tested: upstream's own GPU tests, and transcription with any other speech
+model.
+
+The earlier 4.8.x candidates are superseded. Generation C takes 4.9.5 from this
+recipe at its next build, in place of the selected 4.8.2. The 4.7.2 package
+files are kept for rollback.
+
+This section records no freshness sweep.
+
 ## 2026-10-16 Freshness Dispositions and Confirming Sweep
 
 The daily metadata sweep adds five candidate records without changing C's

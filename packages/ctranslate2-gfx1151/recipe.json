@@ -1,14 +1,17 @@
 {
   "maintenance": {
     "divergence_notes": [
-      "Uses upstream OpenNMT CTranslate2 4.7.2 because the tagged release carries first-party HIP build support.",
+      "Uses upstream OpenNMT CTranslate2 4.9.5 because tagged releases carry first-party HIP build support.",
       "Enables the ROCm HIP backend for gfx1151 while keeping the AUR baseline's OpenBLAS/Ruy CPU backend shape.",
-      "Disables the optional CLI target until the vendored cxxopts clang 22 include failure is patched or upstreamed.",
-      "Relaxes the exact pybind11 build requirement to use Arch's system pybind11 package."
+      "Disables the optional CLI target. Its 4.7.2 build failed under clang 22 on the vendored cxxopts; 4.9.5 vendors a newer cxxopts, and the CLI has not been retried.",
+      "Relaxes the exact pybind11 build requirement to use Arch's system pybind11 package.",
+      "Drops /usr/local/lib64 and /usr/local/lib from the Python extension's library search path.",
+      "Carries upstream commit 483e6311e184aae16a5fb35ea964ea898390959b (#2301) unchanged, which checks model files more strictly. Drop it at the first release that contains it."
     ],
     "update_notes": [
       "Re-check AUR ctranslate2 first for Arch packaging drift.",
       "Compare upstream OpenNMT release notes and the ROCm fork for HIP-specific fixes before changing the source lane.",
+      "On 2027-01-01, updated the source to 4.9.5 (#120).",
       "Keep Open WebUI STT validation separate from package-build proof when the CTranslate2, faster-whisper, Open WebUI, or ROCm package lanes change."
     ]
   },
@@ -18,7 +21,7 @@
     "ctranslate2-gfx1151",
     "python-ctranslate2-gfx1151"
   ],
-  "pkgver": "4.7.2",
+  "pkgver": "4.9.5",
   "policy": {
     "advisory_references": [
       "https://github.com/ROCm/CTranslate2",
@@ -44,7 +47,6 @@
       "python-numpy-gfx1151",
       "python-pytorch-opt-rocm-gfx1151",
       "python-pyyaml-gfx1151",
-      "python-setuptools",
       "rocblas-gfx1151",
       "rocm-sysdeps-gfx1151"
     ],
@@ -76,7 +78,7 @@
       "python-ctranslate2"
     ],
     "source_refs": [
-      "git+https://github.com/OpenNMT/CTranslate2.git#tag=v4.7.2"
+      "git+https://github.com/OpenNMT/CTranslate2.git#tag=v4.9.5"
     ],
     "submodule_refs": [
       "https://github.com/google/cpu_features.git",
@@ -86,14 +88,15 @@
       "https://github.com/google/googletest.git",
       "https://github.com/google/ruy.git",
       "https://github.com/gabime/spdlog.git",
-      "https://github.com/NVIDIA/thrust.git",
-      "https://github.com/NVIDIA/cub.git"
+      "https://github.com/NVIDIA/cccl.git"
     ],
     "source_patches": [
-      "0001-relax-pybind11-build-requirement.patch"
+      "0001-relax-pybind11-build-requirement.patch",
+      "0002-drop-usr-local-library-search-path.patch",
+      "0003-upstream-483e6311.patch"
     ],
     "template": "manual-split-cmake-python",
-    "upstream_version": "4.7.2",
+    "upstream_version": "4.9.5",
     "url": "https://github.com/OpenNMT/CTranslate2"
   },
   "provenance": {
