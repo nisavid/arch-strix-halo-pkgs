@@ -40,8 +40,7 @@ packages/ctranslate2-gfx1151/cxxopts/
 packages/ctranslate2-gfx1151/googletest/
 packages/ctranslate2-gfx1151/ruy/
 packages/ctranslate2-gfx1151/spdlog/
-packages/ctranslate2-gfx1151/thrust/
-packages/ctranslate2-gfx1151/cub/
+packages/ctranslate2-gfx1151/cccl/
 repo/
 docs/superpowers/
 docs/worklog/

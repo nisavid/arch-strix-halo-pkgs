@@ -5,7 +5,7 @@ pkgname=(
   'ctranslate2-gfx1151'
   'python-ctranslate2-gfx1151'
 )
-pkgver=4.7.2
+pkgver=4.9.5
 pkgrel=1
 pkgdesc='CTranslate2 inference runtime rebuilt with ROCm HIP for Strix Halo gfx1151'
 arch=('x86_64')
@@ -41,9 +41,12 @@ source=(
   'git+https://github.com/pytorch/cpuinfo.git'
   'git+https://github.com/google/ruy.git'
   'git+https://github.com/gabime/spdlog.git'
-  'git+https://github.com/NVIDIA/thrust.git'
-  'git+https://github.com/NVIDIA/cub.git'
+  'git+https://github.com/NVIDIA/cccl.git'
   '0001-relax-pybind11-build-requirement.patch'
+  '0002-drop-usr-local-library-search-path.patch'
+  # Upstream commit 483e6311e184aae16a5fb35ea964ea898390959b (#2301), unchanged.
+  # Drop it at the first release that contains it.
+  '0003-upstream-483e6311.patch'
 )
 sha256sums=(
   'SKIP'
@@ -57,15 +60,18 @@ sha256sums=(
   'SKIP'
   'SKIP'
   'SKIP'
+  '598fda078fd6bae06e2d2c9bed21e36b5a9fb02d45c6db74c878203e68734d50'
 )
 
 prepare() {
   cd CTranslate2
 
   git submodule init
-  for submodule in cpu_features cutlass cxxopts googletest ruy spdlog thrust; do
+  for submodule in cpu_features cutlass cxxopts googletest ruy spdlog; do
     git config "submodule.third_party/${submodule}.url" "$srcdir/${submodule}"
   done
+  # Upstream keeps the thrust name for what is now NVIDIA's CCCL repository.
+  git config submodule.third_party/thrust.url "$srcdir/cccl"
   git submodule sync
   git -c protocol.file.allow=always submodule update
 
@@ -77,16 +83,15 @@ prepare() {
   git -c protocol.file.allow=always submodule update
   popd
 
-  pushd third_party/thrust
-  git submodule init
-  git config submodule.cub.url "$srcdir/cub"
-  git submodule sync
-  git -c protocol.file.allow=always submodule update
-  popd
-
-  if ! patch --dry-run -R -Np1 -i "$srcdir/0001-relax-pybind11-build-requirement.patch" >/dev/null 2>&1; then
-    patch -Np1 -i "$srcdir/0001-relax-pybind11-build-requirement.patch"
-  fi
+  local _patch
+  for _patch in \
+    0001-relax-pybind11-build-requirement.patch \
+    0002-drop-usr-local-library-search-path.patch \
+    0003-upstream-483e6311.patch; do
+    if ! patch --dry-run -R -Np1 -i "$srcdir/$_patch" >/dev/null 2>&1; then
+      patch -Np1 -i "$srcdir/$_patch"
+    fi
+  done
 
   git clean python -dfx
 }
@@ -162,13 +167,11 @@ package_python-ctranslate2-gfx1151() {
     'python-numpy-gfx1151'
     'python-pytorch-opt-rocm-gfx1151'
     'python-pyyaml-gfx1151'
-    'python-setuptools'
   )
   provides=('python-ctranslate2')
   conflicts=('python-ctranslate2')
 
   cd CTranslate2/python
-  export PYTHONPYCACHEPREFIX="$srcdir/python-pycache"
   /usr/bin/python -m installer --destdir="$pkgdir" dist/*.whl
 
   install -Dm644 ../LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"

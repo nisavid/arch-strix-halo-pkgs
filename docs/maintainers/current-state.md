@@ -4,6 +4,63 @@ The package, deployment, and live-validation narrative below remains a
 2026-06-15 snapshot. Dated records come first, newest first; older
 reconciliations remain as dated history.
 
+## 2027-01-01 CTranslate2 4.9.5 Built, Not Installed
+
+The maintainer approved refreshing CTranslate2 for its security fixes
+([#120](https://github.com/nisavid/arch-strix-halo-pkgs/issues/120)). The
+source of `ctranslate2-gfx1151` and `python-ctranslate2-gfx1151` moves from
+4.7.2 to upstream tag `v4.9.5`.
+
+Two published advisories cover releases before 4.8.1: CVE-2026-102566
+(GHSA-7xqx-34h9-2w97, high) and CVE-2026-102567 (GHSA-wjw8-fx44-f93w, medium).
+Both fixes are present in the 4.9.5 source. The package also includes upstream
+commit `483e6311` (#2301), which checks model files more strictly.
+
+States recorded separately:
+
+- **Source updated:** 4.7.2 to 4.9.5, with three source patches. They relax the
+  pybind11 requirement, drop `/usr/local` from the Python extension's library
+  search path, and add upstream commit `483e6311` unchanged.
+- **Built:** yes, on 2027-01-01. Both 4.9.5-1 packages built with HIP enabled
+  for `gfx1151`. They are not in a package repository.
+- **Tested before installation:** from the unpacked packages, on the CPU only.
+  No GPU test has run.
+- **Installed:** no. The installed packages are 4.7.2-1.
+- **Installed-smoked:** no.
+- **Live-scenario validated:** no.
+
+From the unpacked packages, the Python module imports and reports 4.9.5, and
+`faster-whisper` transcribes a short clip on the CPU with word timestamps on
+and off. Upstream's tests, run with the GPU hidden, gave:
+
+- **C++:** 440 passed, none failed, and 291 were skipped, most because they
+  need a GPU.
+- **Python:** 411 passed, 2 failed, and 323 were skipped, most because they
+  need a GPU or an Apple Metal device. Another 100 tests and one whole test
+  file were left out. Most of those need models or Python packages that are not
+  available here.
+
+The two failures:
+
+- `test_omnivoice_iterative_generation[mha-4-2-0-cpu]` failed. One of 12 tokens
+  differs from PyTorch's, because two candidates are so close that rounding
+  decides between them. Upstream marks OmniVoice as experimental. This is the
+  one accepted exception.
+- `test_logging` failed only because the Python package `wurlitzer`, which the
+  test needs, is not installed here. It does not hold up installation.
+
+Not tested: the GPU, the models in use, and the installed packages. Before
+installation, the unpacked packages have to list the GPU as supported and pass
+GPU tests. After installation, a `faster-whisper` transcript with timestamps
+made on the GPU has to match one made on the CPU. 4.9.4 made a new Whisper
+timestamp path the default, so that comparison also covers it.
+
+The earlier 4.8.x candidates are superseded. Generation C takes 4.9.5 from this
+recipe at its next build, in place of the selected 4.8.2. The 4.7.2 package
+files are kept for rollback.
+
+This section records no freshness sweep.
+
 ## 2026-10-16 Freshness Dispositions and Confirming Sweep
 
 The daily metadata sweep adds five candidate records without changing C's
