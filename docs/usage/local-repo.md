@@ -6,16 +6,26 @@ validation inside the package manager instead of spreading state across manual
 `pacman -U` commands and build directories.
 
 `repo/x86_64` is the working package repo inside this checkout. It is ignored
-by Git and can be missing or stale. Treat it as a build output, not as source of
-truth.
+by Git and can be missing or stale. Treat it as a build output. The published
+repo, `/srv/pacman/strix-halo-gfx1151/x86_64`, is the source of truth for what
+this host can install. Never sync the working repo over it: that would roll back
+or remove anything published since the working repo was last brought up to date.
 
 ## The Short Version
 
-If package archives are already present in `repo/x86_64`, publish them:
+If package archives are already present in `repo/x86_64` and nothing is published
+yet, publish them all:
 
 ```bash
-sudo install -d /srv/pacman/strix-halo-gfx1151/x86_64
-sudo rsync -a --delete repo/x86_64/ /srv/pacman/strix-halo-gfx1151/x86_64/
+sudo -v
+python tools/publish_pacman_repo.py --initial --sudo
+```
+
+Once a repo is published, add packages to it by name:
+
+```bash
+sudo -v
+python tools/publish_pacman_repo.py --sudo <pkgname>...
 ```
 
 After completing [Enable The Repo In Pacman](#enable-the-repo-in-pacman) below once, refresh metadata and install packages:
@@ -26,8 +36,8 @@ paru -S rocm-gfx1151 python-vllm-rocm-gfx1151 llama.cpp-hip-gfx1151 lemonade
 ```
 
 If the repo has not been built yet, build packages first with `makepkg` or
-`tools/amerge`, then publish the resulting `repo/x86_64` directory. The exact
-pacman stanza is below.
+`tools/amerge`, then publish them from `repo/x86_64`. The exact pacman stanza is
+below.
 
 ## Build One Package
 
@@ -50,7 +60,7 @@ The updater treats the current PKGBUILD's package archives as authoritative for
 that package's output names while preserving unrelated packages already present
 in `repo/x86_64`.
 
-## Publish The Local Repo
+## Publish Packages
 
 Pacman should consume a world-traversable published copy, not a checkout path in
 a private home directory.
@@ -65,12 +75,113 @@ This path and the `strix-halo-gfx1151` pacman database basename belong to this
 repo. The sibling `arch-pkgs` repo publishes to `/srv/pacman/nisavid/x86_64`;
 do not use that target for Strix Halo package artifacts.
 
-Publish the current working repo contents:
+Publishing adds the packages you name and leaves everything else in the published
+repo as it was. Check first, then publish:
 
 ```bash
-sudo install -d /srv/pacman/strix-halo-gfx1151/x86_64
-sudo rsync -a --delete repo/x86_64/ /srv/pacman/strix-halo-gfx1151/x86_64/
+python tools/publish_pacman_repo.py --check <pkgname>...
+sudo -v
+python tools/publish_pacman_repo.py --sudo <pkgname>...
 ```
+
+Name every output of a split package that you want published. With `--sudo`, the
+tool never asks for a password, so sign in with `sudo -v` first. Leave out both if
+your user can write to the published repo and to the backup folder.
+
+Publish only with this tool or `tools/amerge`, run any repair command on the
+published folder under the same lock as shown below, and run only one `amerge` at
+a time.
+
+The tool holds a lock on the published folder from its first read to its last
+comparison, so a second publish waits for the first. It works in this order and
+prints each command that writes:
+
+1. Refuse if the working repo has an older version of any published package, or
+   lacks one, or if the published databases disagree with each other.
+2. Back up the published repo to `/srv/pacman/strix-halo-gfx1151/backups/`. The
+   databases are copied and the archives are hard-linked, so a backup on the same
+   filesystem takes little space. `--backup-root` puts it elsewhere.
+3. Copy the named archives to `.partial/` in the published folder and compare
+   their SHA-256 checksums with the working repo's database.
+4. Move the copies into place without overwriting any file.
+5. Run `repo-add` on those archives only.
+6. Compare both databases and the file list with the backup. Only the named
+   packages may differ.
+
+It exits with status 2 when it refuses and nothing was published, and with status
+1 when a step failed after copying began. `--initial` publishes the whole working
+repo and is refused once anything is published.
+
+Older archives stay in the published repo, and backups are kept until you delete
+them.
+
+### If The Working Repo Is Behind
+
+Bring it up to date from the published repo. This direction is safe for the
+published repo:
+
+```bash
+rsync -a /srv/pacman/strix-halo-gfx1151/x86_64/ repo/x86_64/
+```
+
+Then run `tools/update_pacman_repo.py` again for each package you still want to
+publish.
+
+### If The Version Is Already Published
+
+A published archive is never replaced, so a rebuild needs a higher `pkgrel`
+before it can be published. `tools/amerge run` checks this before it builds
+anything, for every package it would build, including those that `--deps`,
+`--rdeps`, `--all`, and `--installed` select. Raise `pkgrel` for the packages it
+names, or leave them out. To finish a run that stopped partway, use
+`tools/amerge resume <short-id>` with its ID from `tools/amerge history`. A new
+run would refuse the packages already published, and plain `resume` picks the
+latest plan, which may be a refused one.
+
+### Undo A Publish
+
+Undo it package by package, so that packages published since then stay. The
+earlier archives are still in the published folder. To go back to one:
+
+```bash
+cd /srv/pacman/strix-halo-gfx1151/x86_64
+flock . sudo repo-add strix-halo-gfx1151.db.tar.zst <earlier-archive>
+```
+
+To remove a package that was not published before:
+
+```bash
+cd /srv/pacman/strix-halo-gfx1151/x86_64
+flock . sudo repo-remove strix-halo-gfx1151.db.tar.zst <pkgname>
+```
+
+`flock` takes the same lock as the publish tool.
+
+### If The Published Databases Are Damaged
+
+If `repo-add` was interrupted, the published databases can be missing or disagree
+with each other, and the tool refuses to publish. Restore both from the newest
+backup:
+
+```bash
+cd /srv/pacman/strix-halo-gfx1151
+flock x86_64 sudo cp -a backups/<newest-backup>/strix-halo-gfx1151.{db,files}* x86_64/
+```
+
+Don't restore an older backup: that would drop every package published after it.
+
+The newest backup shows the state before the last publish, so restoring it takes
+that publish back, even if what was interrupted was a later undo or removal.
+`--check` passes anyway. To see which archives were added since that backup, run
+this in the same folder:
+
+```bash
+diff <(ls backups/<newest-backup>) <(ls x86_64)
+```
+
+Publish those packages again. Then repeat every undo and removal made since that
+backup, not only the interrupted one: the restore took them all back. The command
+shows nothing if the last publish reused an archive that was already in the folder.
 
 ## Enable The Repo In Pacman
 
@@ -121,7 +232,8 @@ python tools/update_pacman_repo.py \
   --package-dir packages/<pkgname> \
   --repo-dir repo/x86_64 \
   --require-packagelist
-sudo rsync -a --delete repo/x86_64/ /srv/pacman/strix-halo-gfx1151/x86_64/
+sudo -v
+python tools/publish_pacman_repo.py --sudo <pkgname>
 sudo pacman -Sy
 paru -S <pkgname>
 ```
@@ -133,7 +245,8 @@ Then rerun the smallest smoke test that proves the repaired package behavior.
 For an initial migration from a monolithic replacement package such as
 `rocm-gfx1151-bin`:
 
-1. Publish the full replacement closure into the local repo.
+1. Publish the full replacement closure into the local repo, with `--initial` if
+   nothing is published yet.
 2. Rehearse the pacman transaction against a fake root when the package closure
    or conflict set is uncertain.
 3. Perform the live install from the local repo.
@@ -145,8 +258,8 @@ This is the pattern used for the first successful live cutover of this stack.
 ## Use Amerge For Package Workflows
 
 `amerge` plans package work, rebuilds selected source packages, refreshes
-`repo/x86_64`, republishes the local pacman repo, and reinstalls through
-pacman.
+`repo/x86_64`, adds the selected packages to the published pacman repo, and
+reinstalls through pacman.
 
 Build, publish, and install selected packages:
 
@@ -166,6 +279,12 @@ tools/amerge run --rdeps python-amd-aiter-gfx1151
 By default, explicit targets rebuild only those targets. Dependencies are used
 for ordering and can be opted into with `--deps`. If no targets or selectors
 are given, `amerge` prompts on a TTY and fails fast otherwise.
+
+`run`, `publish`, and `deploy` first check that the working repo is not behind the
+published repo, and stop before building or publishing anything if it is. `run`
+also stops there if a selected package's version is already published. They
+publish with `tools/publish_pacman_repo.py`, as described in
+[Publish Packages](#publish-packages).
 
 `run` builds roots in merge order and publishes each root immediately after a
 successful build. When later selected builds need rebuilt repo outputs through
@@ -189,9 +308,11 @@ tools/amerge deploy python-amd-aiter-gfx1151
 
 - `build` runs package builds only and does not pre-warm sudo. Use it for
   unprivileged rebuild attempts when host build dependencies are already
-  installed.
-- `publish` refreshes the working repo and published pacman repo for selected
-  package outputs.
+  installed. It does not check what is published. To deploy the result, build only
+  packages whose `pkgrel` or version you raised: `publish` and `deploy` stop at the
+  first package rebuilt at a version that is already published.
+- `publish` refreshes the working repo for the selected package roots and adds
+  their outputs to the published pacman repo.
 - `install` installs selected outputs through pacman.
 - `deploy` skips `makepkg`; use it after packages already exist and only the
   host-facing publish/install half remains.
@@ -211,7 +332,8 @@ Interactive runs preview the merge plan and ask for confirmation unless
 `-y/--noconfirm` is given. Noninteractive runs skip the prompt and preview
 unless `--preview=flat`, `--preview=tree`, or `--preview=commands` is requested.
 Use the commands preview when you want to inspect the exact `makepkg`, publish,
-and install commands before privileged operations.
+and install commands before privileged operations. The publish command prints the
+privileged commands it runs as it runs them.
 
 ```bash
 tools/amerge run --preview=tree python-vllm-rocm-gfx1151
@@ -230,6 +352,9 @@ tools/amerge history
 tools/amerge history show <short-id>
 tools/amerge logs latest --path
 ```
+
+`resume` refuses plans saved by older versions of `amerge` that publish by
+syncing the working repo over the published one. Start a new plan instead.
 
 `amerge history` is an alias for `amerge history list`. It renders retained
 plans as a compact table with the short hex ID, local creation time, status,

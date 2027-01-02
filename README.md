@@ -123,13 +123,16 @@ Then choose the path that matches your role.
 ### I Want To Install Built Packages
 
 This repository does not commit binary package archives. If `repo/x86_64` has
-already been populated on your machine, publish it to a world-traversable local
-pacman repo and enable that repo in pacman:
+already been populated on your machine and nothing is published yet, publish it
+to a world-traversable local pacman repo and enable that repo in pacman:
 
 ```bash
-sudo install -d /srv/pacman/strix-halo-gfx1151/x86_64
-sudo rsync -a --delete repo/x86_64/ /srv/pacman/strix-halo-gfx1151/x86_64/
+sudo -v
+python tools/publish_pacman_repo.py --initial --sudo
 ```
+
+To add packages to a repo that is already published, name them instead. See
+[Publish Packages](docs/usage/local-repo.md#publish-packages).
 
 Then add the pacman stanza and install packages using the steps in the
 [local repo guide](docs/usage/local-repo.md). A typical install target is:

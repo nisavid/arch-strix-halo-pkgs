@@ -13,6 +13,10 @@ This repo's local pacman target is `strix-halo-gfx1151`, published at
 repo target `nisavid` or `/srv/pacman/nisavid/x86_64` for Strix Halo package
 artifacts.
 
+The published repo is the source of truth. Publish only by adding named packages,
+through `tools/amerge` or `tools/publish_pacman_repo.py`. Never sync
+`repo/x86_64` over the published repo.
+
 ## Completion Rule
 
 Host deployment is only the host-mutation phase. If the package lane changed
@@ -31,16 +35,23 @@ autonomously when the required build dependencies are already available, then
 hand off only the narrow `tools/amerge deploy ...` command when privileged
 publish/install remains.
 
-Default broad package flow when installed repo packages are affected:
+Default broad package flow when installed repo packages are affected: raise
+`pkgrel` for each affected package whose version is already published, then build
+only the package roots you raised, by name:
 
 ```bash
-tools/amerge build --installed
+tools/amerge build <package-root>...
 ```
 
-Then hand off only the privileged publish/install step if it remains:
+`build` does not check what is published, and `deploy` stops at the first package
+rebuilt at a version that is already published. So do not use `--installed` or
+`--all` here unless every package they select has a raised `pkgrel` or version.
+
+Then hand off only the privileged publish/install step if it remains, with the
+same names:
 
 ```bash
-tools/amerge deploy --installed
+tools/amerge deploy <package-root>...
 ```
 
 If package artifacts are already built and only publish/install remains:
@@ -52,7 +63,7 @@ tools/amerge deploy <package-root>...
 If the user wants to inspect the privileged commands first:
 
 ```bash
-tools/amerge deploy --installed --preview=commands
+tools/amerge deploy --preview=commands <package-root>...
 ```
 
 ## Command Selection
@@ -123,8 +134,15 @@ user wants a colorized plan captured in logs or chat.
   outputs are installed in a final transaction.
 - Publish steps require package archives matching the current PKGBUILD
   `makepkg --packagelist`, so stale built artifacts fail before republishing.
-- A `--require-packagelist` publish treats current PKGBUILD outputs as
-  authoritative for their package names and preserves unrelated repo packages.
+- A `--require-packagelist` update treats current PKGBUILD outputs as
+  authoritative for their package names and preserves unrelated packages in the
+  working repo.
+- `run`, `publish`, and `deploy` refuse when `repo/x86_64` is older than the
+  published repo or lacks something published. Bring it up to date as described
+  under "If The Working Repo Is Behind" in `docs/usage/local-repo.md`.
+- Published archives are never overwritten. `run` refuses, before any build, if a
+  selected package's version is already published. Raise its `pkgrel` or leave it
+  out.
 - A plan holds `active.lock` while running; do not start a second resume or run
   against the same plan if `history` reports it active.
 - If no targets or selectors are given, hand the command to the user only for an

@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = REPO_ROOT / "tools"
@@ -13,6 +15,9 @@ SPEC = importlib.util.spec_from_file_location("update_pacman_repo", MODULE_PATH)
 assert SPEC and SPEC.loader
 update_pacman_repo = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(update_pacman_repo)
+
+
+pytestmark = pytest.mark.usefixtures("no_real_sudo")
 
 
 def pkg(path: Path, name: str, version: str) -> update_pacman_repo.PackageInfo:
