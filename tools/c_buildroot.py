@@ -713,8 +713,13 @@ class EnterOptions:
     env: dict[str, str] = field(default_factory=dict)
 
 
+# Every sandbox starts from an empty environment. Full paths, because `env -i`
+# also drops PATH.
+SANDBOX_LAUNCH = ("/usr/bin/env", "-i", "/usr/bin/bwrap")
+
+
 def bwrap_args(root: Path, opts: EnterOptions) -> list[str]:
-    args = ["bwrap"]
+    args = [*SANDBOX_LAUNCH]
     args += ["--bind" if opts.rw else "--ro-bind", str(root), "/"]
     args += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
              "--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]
