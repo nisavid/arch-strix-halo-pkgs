@@ -905,8 +905,107 @@ def test_enter_flags_stay_out_of_the_command():
 
 
 def test_bwrap_rw_only_when_asked(tmp_path):
-    assert cbr.bwrap_args(tmp_path, cbr.EnterOptions())[1] == "--ro-bind"
-    assert cbr.bwrap_args(tmp_path, cbr.EnterOptions(rw=True))[1] == "--bind"
+    def root_mount(opts):
+        args = cbr.bwrap_args(tmp_path, opts)
+        return args[args.index("/usr/bin/bwrap") + 1:][:3]
+
+    assert root_mount(cbr.EnterOptions()) == ["--ro-bind", str(tmp_path), "/"]
+    assert root_mount(cbr.EnterOptions(rw=True)) == ["--bind", str(tmp_path), "/"]
+
+
+EMPTY_ENV_LAUNCH = ["/usr/bin/env", "-i", "/usr/bin/bwrap"]
+
+
+def test_every_sandbox_starts_from_an_empty_environment(tmp_path, monkeypatch):
+    args = cbr.bwrap_args(tmp_path, cbr.EnterOptions())
+    assert args[:3] == EMPTY_ENV_LAUNCH and "--unshare-all" in args
+
+    ran = []
+    monkeypatch.setattr(cbr.subprocess, "run",
+                        lambda argv, **kwargs: ran.append(argv) or subprocess.CompletedProcess(argv, 0))
+    cbr.run_in_root(tmp_path, ["ldconfig"])
+    assert ran[0][:3] == EMPTY_ENV_LAUNCH and ran[0][-2:] == ["--", "ldconfig"]
+
+    entered = []
+    monkeypatch.setattr(cbr, "require_build_slice", lambda runner=None: None)
+    monkeypatch.setattr(cbr, "current_cgroup", lambda *a, **k: INSIDE)
+    monkeypatch.setattr(cbr.os, "execvp", lambda file, argv: entered.append(argv))
+    own, command = cbr.split_command(["enter", str(tmp_path), "--", "true"])
+    a = cbr.build_parser().parse_args(own)
+    a.command = command
+    cbr.cmd_enter(a)
+    assert entered[0][:7] == ["choom", "-n", "500", "--", *EMPTY_ENV_LAUNCH]
+    assert entered[0][-2:] == ["--", "true"]
+
+
+# Reads every process's environment and arguments with bash alone. It prints
+# only process IDs and a verdict, never a value.
+MARKER_CHECK = r"""
+mapfile -t needles < /build/needles
+for dir in /proc/[0-9]*; do
+  for file in environ cmdline; do
+    if ! mapfile -d '' -t items 2>/dev/null < "$dir/$file"; then
+      echo "${dir#/proc/} $file unreadable"
+      continue
+    fi
+    verdict=clean
+    for item in "${items[@]}"; do
+      for needle in "${needles[@]}"; do
+        [[ $item == *"$needle"* ]] && verdict=found
+      done
+    done
+    echo "${dir#/proc/} $file $verdict"
+  done
+done
+"""
+
+
+def sandbox_problem() -> str | None:
+    """Why a sandbox cannot start here, or None. Uses a fixed command, not the tool's own."""
+    for needed in ("/usr/bin/env", "/usr/bin/bwrap", "/usr/bin/bash", "/usr/bin/true"):
+        if not os.access(needed, os.X_OK):
+            return f"{needed} is not installed"
+    if shutil.which("ldd") is None:
+        return "ldd is not installed"
+    trial = subprocess.run(["/usr/bin/env", "-i", "/usr/bin/bwrap", "--ro-bind", "/", "/", "--dev", "/dev",
+                            "--proc", "/proc", "--unshare-all", "--", "/usr/bin/true"],
+                           capture_output=True, text=True, check=False)
+    if trial.returncode != 0:
+        return f"bwrap cannot start a sandbox here: {trial.stderr.strip() or trial.returncode}"
+    return None
+
+
+def bash_root(path: Path) -> Path:
+    """A root that holds only bash, the libraries it needs, and the mount points."""
+    linked = subprocess.run(["ldd", "/usr/bin/bash"], capture_output=True, text=True, check=True).stdout
+    libraries = [word for line in linked.splitlines() for word in line.split() if word.startswith("/")]
+    for source in ("/usr/bin/bash", *libraries):
+        target = path / source.lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source, target)
+    for mount in ("dev", "proc", "tmp", "run", *cbr.MOUNT_POINTS):
+        (path / mount).mkdir()
+    return path
+
+
+def test_a_marker_set_outside_is_in_no_process_inside(tmp_path, monkeypatch):
+    problem = sandbox_problem()
+    if problem:
+        pytest.skip(problem)
+    name, value = "ASHP_TEST_MARKER", f"made-up-{tmp_path.name}-value"
+    monkeypatch.setenv(name, value)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "needles").write_text(f"{name}\n{value}\n")
+    (work / "check.sh").write_text(MARKER_CHECK)
+
+    proc = cbr.run_in_root(bash_root(tmp_path / "root"), ["bash", "/build/check.sh"],
+                           cbr.EnterOptions(work=work), capture=True)
+
+    verdicts = {tuple(line.split()[:2]): line.split()[2] for line in proc.stdout.splitlines()}
+    # The sandbox's first process and the shell that runs the check.
+    assert ("1", "environ") in verdicts and len(verdicts) >= 4
+    assert set(verdicts.values()) == {"clean"}, verdicts
 
 
 def test_publish_refuses_host_repos_and_runs_repo_add(tmp_path):
@@ -1222,7 +1321,7 @@ def test_probe_launches_the_root_in_the_capped_build_slice(tmp_path, monkeypatch
     assert len(launched) == 1
     argv = launched[0]
     assert argv[:8] == ["systemd-run", "--user", "--scope", "--slice=builds.slice", "choom", "-n", "500", "--"]
-    assert argv[8] == "bwrap" and argv[-2:] == ["bash", "/build/run.sh"]
+    assert argv[8:11] == EMPTY_ENV_LAUNCH and argv[-2:] == ["bash", "/build/run.sh"]
     assert ("--dev-bind", "/dev/kfd", "/dev/kfd") in zip(argv, argv[1:], argv[2:])
     assert (rc, report["violations"]) == (0, [])
 

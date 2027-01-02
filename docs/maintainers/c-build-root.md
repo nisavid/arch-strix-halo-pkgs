@@ -44,7 +44,10 @@ it that way:
    other file from the host's configured mirrors and accepts it only when its
    sha256 matches the sync DB. The lock records the DB sha256 for every
    package, and `populate` checks it again.
-3. **Mounts.** `enter` builds the bubblewrap command with `--clearenv` and
+3. **Mounts.** Every sandbox starts from an empty environment: the command
+   begins with `/usr/bin/env -i /usr/bin/bwrap`, and the root gets only the
+   variables that the tool sets and the ones you pass with `--setenv`.
+   `enter` builds the bubblewrap command with `--clearenv` and
    `--unshare-all`. The only host paths it binds are the root (read-only
    unless `--rw`), the work, pkgdest, srcdest and ccache dirs you pass,
    `/dev`, `/proc`, and, with `--gpu`, `/dev/kfd`, `/dev/dri` and `/sys`
@@ -53,9 +56,9 @@ it that way:
    `CMAKE_PREFIX_PATH` are never passed in.
    `enter` launches the whole bubblewrap command in the host's memory-capped
    `builds.slice`: outside the slice it starts
-   `systemd-run --user --scope --slice=builds.slice choom -n 500 -- bwrap …`,
-   and inside the slice it adds only `choom -n 500`. Every process in the
-   root inherits the cap and the raised OOM score, so an overrun kills a
+   `systemd-run --user --scope --slice=builds.slice choom -n 500 --` in front
+   of that command, and inside the slice it adds only `choom -n 500`. Every
+   process in the root inherits the cap and the raised OOM score, so an overrun kills a
    compiler and fails the build without touching the launching process. The
    host's makepkg and ninja shims cannot see into the root, which is why the
    launch itself is wrapped. `enter` refuses to start unless `builds.slice` is
