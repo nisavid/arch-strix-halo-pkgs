@@ -5454,7 +5454,7 @@ previous_recorded = "4.7.2 / 4.7.1-1"
 latest = "4.9.5"
 discovery_status = "stable_update_available"
 disposition = "tracked"
-disposition_reason = "The maintainer approved this refresh on 2026-12-24 (#120). The package source moved to 4.9.5 on 2027-01-01. Both 4.9.5-1 packages were built that day and tested unpacked, on the CPU only. Of upstream's tests, two Python tests failed; docs/maintainers/current-state.md names them and the one accepted exception. Neither package is installed, and no GPU test has run. 4.9.5 supersedes the earlier 4.8.x candidates. Generation C takes 4.9.5 from this recipe at its next build, in place of the selected 4.8.2."
+disposition_reason = "The maintainer approved this refresh on 2026-12-24 (#120). Both 4.9.5-1 packages are built, installed, and published to the local repository. docs/maintainers/current-state.md has the results, the one accepted exception, and what is untested. 4.9.5 supersedes the earlier 4.8.x candidates. Generation C takes 4.9.5 from this recipe at its next build, in place of the selected 4.8.2."
 salient_changes = [
   "CVE-2026-102566 (GHSA-7xqx-34h9-2w97, high) and CVE-2026-102567 (GHSA-wjw8-fx44-f93w, medium) are fixed upstream since 4.8.1. Both fixes are present in the 4.9.5 source",
   "4.8.2, 4.8.4, 4.9.1, and 4.9.5 add further bounds and size checks. Since 4.9.5, beam search with random sampling needs sampling_topk to be 0, 1, or at least twice the beam size, and forward_batch rejects a batch whose sequences are all empty",
@@ -5467,8 +5467,8 @@ package_source_update_needed = false
 host_validation_needed = true
 next_gate_kind = "github_issue"
 next_gate_issue = 120
-next_gate_label = "List the GPU and run GPU tests from the unpacked packages, then install and compare GPU and CPU faster-whisper transcripts with timestamps"
-last_reviewed = "2027-01-01"
+next_gate_label = "Decide whether 4.9.5 can be adopted under #120 while the Open WebUI speech-to-text re-smoke stays with generation C"
+last_reviewed = "2027-01-02"
 
 [candidates."lemonade-fork-3df36c4-upstream-2026.42.1"]
 family = "lemonade"

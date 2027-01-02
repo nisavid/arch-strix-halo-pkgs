@@ -56,12 +56,10 @@ lane until a fork-only fix is locally required.
 ## Validation Notes
 
 The source moved to 4.9.5 on 2027-01-01
-([#120](https://github.com/nisavid/arch-strix-halo-pkgs/issues/120)). Both
-4.9.5-1 packages were built that day with HIP enabled and tested unpacked, on
-the CPU only. Two of upstream's Python tests failed: one OmniVoice test, which
-is the one accepted exception, and `test_logging`, which needs the Python
-package `wurlitzer`. The results are in `docs/maintainers/current-state.md`.
-4.9.5 is not installed, and no GPU test has run.
+([#120](https://github.com/nisavid/arch-strix-halo-pkgs/issues/120)), and both
+4.9.5-1 packages are installed. The dated record in
+`docs/maintainers/current-state.md` has the build, test, and GPU results, and
+what is still untested.
 
 The rest of this section is for 4.7.2.
 
@@ -77,10 +75,6 @@ builds the library and Python wheel after relaxing the pybind11 requirement.
 The package uses `/usr/bin/python` for build/install steps so agent-local
 Python wrappers cannot redirect bytecode caches into host-private cache paths.
 
-The package freshness family was checked on 2026-05-24 and is current for the
-OpenNMT 4.7.2 release, AUR `ctranslate2 4.7.1-1`, and the tracked ROCm fork
-`amd_dev` commit.
-
 The installable `4.7.2-1` package metadata depends on Arch's `openmp` package
 for `libomp.so`.
 
@@ -90,10 +84,10 @@ The root deploy target selects both split outputs:
 tools/amerge deploy ctranslate2-gfx1151
 ```
 
-Both split packages are published to the local `strix-halo-gfx1151` repo and
-installed from that repo. Installed Python smoke passes with CTranslate2 4.7.2
+Both split packages were published to the local `strix-halo-gfx1151` repo and
+installed from that repo. Installed Python smoke passed with CTranslate2 4.7.2
 reporting one ROCm device and CUDA/HIP compute types including `float16`,
-`bfloat16`, `float32`, and int8 variants. `faster_whisper` imports against the
+`bfloat16`, `float32`, and int8 variants. `faster_whisper` imported against the
 installed CTranslate2 module.
 
 The Open WebUI STT consumer path passed on 2026-05-24 against the installed

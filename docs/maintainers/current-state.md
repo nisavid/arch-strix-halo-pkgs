@@ -4,12 +4,12 @@ The package, deployment, and live-validation narrative below remains a
 2026-06-15 snapshot. Dated records come first, newest first; older
 reconciliations remain as dated history.
 
-## 2027-01-01 CTranslate2 4.9.5 Built, Not Installed
+## 2027-01-02 CTranslate2 4.9.5 Installed and Published
 
 The maintainer approved refreshing CTranslate2 for its security fixes
 ([#120](https://github.com/nisavid/arch-strix-halo-pkgs/issues/120)). The
 source of `ctranslate2-gfx1151` and `python-ctranslate2-gfx1151` moves from
-4.7.2 to upstream tag `v4.9.5`.
+4.7.2 to upstream tag `v4.9.5`, and both 4.9.5-1 packages are installed.
 
 Two published advisories cover releases before 4.8.1: CVE-2026-102566
 (GHSA-7xqx-34h9-2w97, high) and CVE-2026-102567 (GHSA-wjw8-fx44-f93w, medium).
@@ -21,17 +21,42 @@ States recorded separately:
 - **Source updated:** 4.7.2 to 4.9.5, with three source patches. They relax the
   pybind11 requirement, drop `/usr/local` from the Python extension's library
   search path, and add upstream commit `483e6311` unchanged.
-- **Built:** yes, on 2027-01-01. Both 4.9.5-1 packages built with HIP enabled
-  for `gfx1151`. They are not in a package repository.
-- **Tested before installation:** from the unpacked packages, on the CPU only.
-  No GPU test has run.
-- **Installed:** no. The installed packages are 4.7.2-1.
-- **Installed-smoked:** no.
-- **Live-scenario validated:** no.
+- **Built:** yes, on 2027-01-02 UTC. Both 4.9.5-1 packages built with HIP
+  enabled for `gfx1151`.
+- **Tested before installation:** yes, from the unpacked packages. The Python
+  module imported, reported 4.9.5, and listed one GPU. `faster-whisper`
+  transcribed a short clip with the right words on the CPU and the GPU.
+- **Installed:** yes, on 2027-01-02 UTC, in place of 4.7.2-1.
+- **Published:** yes, after installation on the same day, to the local
+  `strix-halo-gfx1151` repository.
+- **Installed-smoked:** yes. The installed Python module imports, reports 4.9.5,
+  lists one GPU, and transcribed the clip below with the right words.
+- **Live-scenario validated:** no. The Open WebUI speech-to-text path has not
+  been rerun with the 4.9.5 packages. #120 leaves that check to generation C's
+  acceptance.
 
-From the unpacked packages, the Python module imports and reports 4.9.5, and
-`faster-whisper` transcribes a short clip on the CPU with word timestamps on
-and off. Upstream's tests, run with the GPU hidden, gave:
+**Transcription check with the installed packages.** `faster-whisper` loaded
+`faster-whisper-base` and transcribed one 11-second English clip with word
+timestamps: on the GPU with `float16` and with `int8_float16`, and on the CPU
+with `float32`. For the GPU runs the language was set to English, not detected.
+
+- **`float16` on the GPU, `float32` on the CPU:** all 22 words, their times, and
+  both segments are the same.
+- **`int8_float16` on the GPU, `int8_float32` on the CPU:** the CPU transcript
+  was made before installation, from the unpacked packages, whose libraries are
+  identical to the installed ones. The words and punctuation are the same. The
+  GPU result has two segments and the CPU result has one, and the times of four
+  words differ, by at most 0.22 seconds. The two compute types are not the same,
+  and the cause of the difference is not known.
+
+#120 asks for a GPU transcript whose text and timestamps match a CPU run of the
+same clip. The `float16` result meets that.
+
+4.9.4 made a new Whisper timestamp path the default, and these runs used it.
+
+**Upstream's tests** ran before installation with the GPU hidden. The Python
+tests used the unpacked packages. The C++ tests ran from the build folder,
+against the library built there.
 
 - **C++:** 440 passed, none failed, and 291 were skipped, most because they
   need a GPU.
@@ -47,13 +72,10 @@ The two failures:
   decides between them. Upstream marks OmniVoice as experimental. This is the
   one accepted exception.
 - `test_logging` failed only because the Python package `wurlitzer`, which the
-  test needs, is not installed here. It does not hold up installation.
+  test needs, is not installed here. The package does not need it.
 
-Not tested: the GPU, the models in use, and the installed packages. Before
-installation, the unpacked packages have to list the GPU as supported and pass
-GPU tests. After installation, a `faster-whisper` transcript with timestamps
-made on the GPU has to match one made on the CPU. 4.9.4 made a new Whisper
-timestamp path the default, so that comparison also covers it.
+Not tested: upstream's own GPU tests, and transcription with any other speech
+model.
 
 The earlier 4.8.x candidates are superseded. Generation C takes 4.9.5 from this
 recipe at its next build, in place of the selected 4.8.2. The 4.7.2 package
